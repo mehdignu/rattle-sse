@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/mehdignu/rattle-sse/actions/workflows/ci.yml"><img src="https://github.com/mehdignu/rattle-sse/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/anthropics/rattle"><img src="https://img.shields.io/badge/language-Rattle%20%2B%20AnTT-0ea5e9?style=flat-square" alt="Language: Rattle + AnTT" /></a>
   <a href="SPEC.md"><img src="https://img.shields.io/badge/proofs-%23!%5Btotal%5D%20%C2%B7%200%20unsafe-10b981?style=flat-square" alt="Proofs: total, 0 unsafe" /></a>
   <a href="SPEC.md"><img src="https://img.shields.io/badge/security-fail--closed%20limits-f59e0b?style=flat-square" alt="Security: fail-closed limits" /></a>
@@ -31,7 +32,9 @@ It operates strictly on byte chunks (`&[u8]`) rather than owning sockets, HTTP, 
 | [cli/src/main.rt](cli/src/main.rt) | Runnable streaming CLI demo & test harness (`demo`, `parse`, `parse-limits`, `parse-framed`, `format`, `header-safe`) |
 | [tests/compare.py](tests/compare.py) | Independent WHATWG SSE reference oracle, 1-byte/random chunking, security-limit, header-safety, fuzz, and round-trip tests |
 | [tests/mutate.sh](tests/mutate.sh) | Proof-level mutation testing (8 correctness & security bugs verified rejected at proof time) |
-| [scripts/verify.sh](scripts/verify.sh) | Strict end-to-end verification pipeline (static security hygiene + formal proofs + demo + tests + optional mutations) |
+| [scripts/hygiene.py](scripts/hygiene.py) | Static security, proof-integrity, workflow-pinning, container-hardening, and secret hygiene checks |
+| [scripts/verify.sh](scripts/verify.sh) | Strict end-to-end verification pipeline (hygiene + formal proofs + demo + tests + optional mutations) |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | Hardened GitHub Actions CI pipeline (static hygiene, ShellCheck, proofs, tests, and air-gapped mutations) |
 
 ---
 
@@ -143,11 +146,7 @@ Requires x86-64 Linux with AVX2, Docker, and Python 3.
 `//sse` and `//cli` are always proved from scratch; pre-recorded results only avoid re-proving Rattle's own standard library:
 
 ```sh
-mkdir -p ~/.cache/swl-rattle
-curl -fsSL -o ~/.cache/swl-rattle/swl-rattle-proof-results-v0.1.2.tar.gz \
-  https://github.com/Silent-Wolf-Labs/swl-rattle/releases/download/v0.1.2/swl-rattle-proof-results-v0.1.2.tar.gz
-echo "5e7eba556b6e8ea40790132df99c77328b25a58ea0beb02f2bbf1f9613d0f785  $HOME/.cache/swl-rattle/swl-rattle-proof-results-v0.1.2.tar.gz" | sha256sum --check -
-tar -xzf ~/.cache/swl-rattle/swl-rattle-proof-results-v0.1.2.tar.gz -C ~/.cache/swl-rattle
+scripts/fetch-proof-cache.sh
 ```
 
 (To prove Rattle's standard library cold without pre-recorded results, run commands with `RATTLE_CHECKED=off`. After the initial Bazel fetch, set `RATTLE_OFFLINE=1` to build with `--network=none`.)

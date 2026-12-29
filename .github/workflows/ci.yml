@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly verification on Mondays at 04:00 UTC to catch toolchain/env regressions.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      cold_stdlib:
+        description: "Also re-prove Rattle's logic and standard library from scratch (slow, high RAM)"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  hygiene:
+    name: Static Security & Proof Hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run static security, proof, workflow, and secret hygiene checks
+        run: python3 scripts/hygiene.py
+
+      - name: Lint shell scripts with ShellCheck
+        run: shellcheck -S warning scripts/*.sh tests/*.sh
+
+  verify:
+    name: Prove, Test & Mutate
+    needs: [hygiene]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RATTLE_CACHE_DIR: ${{ runner.temp }}/swl-rattle
+      RATTLE_CHECKED: ${{ inputs.cold_stdlib && 'off' || 'take' }}
+      RATTLE_BAZEL_JOBS: ${{ inputs.cold_stdlib && '2' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify host AVX2 support
+        run: grep -qm1 -w avx2 /proc/cpuinfo
+
+      - name: Prepare SHA-256-verified stdlib proof cache
+        if: env.RATTLE_CHECKED == 'take'
+        run: scripts/fetch-proof-cache.sh
+
+      - name: Prove //sse and //cli, run demo, differential/security tests, and air-gapped mutations
+        run: scripts/verify.sh --offline-mutations
+
+      - name: Resource summary
+        if: always()
+        run: |
+          free -m
+          df -h /

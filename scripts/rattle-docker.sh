@@ -46,6 +46,9 @@ elif [ "$CHECKED_MODE" != "off" ]; then
   echo "error: RATTLE_CHECKED must be 'take' or 'off' (got '$CHECKED_MODE')" >&2
   exit 2
 fi
+if [ -n "${RATTLE_BAZEL_JOBS:-}" ]; then
+  EXTRA_BAZEL_ARGS+=(--jobs="$RATTLE_BAZEL_JOBS")
+fi
 
 if [ "$#" -lt 1 ]; then
   echo "usage: $0 <bazel-subcommand> [args...]" >&2
