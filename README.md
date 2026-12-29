@@ -7,7 +7,7 @@
   <a href="SPEC.md"><img src="https://img.shields.io/badge/proofs-%23!%5Btotal%5D%20%C2%B7%200%20unsafe-10b981?style=flat-square" alt="Proofs: total, 0 unsafe" /></a>
   <a href="SPEC.md"><img src="https://img.shields.io/badge/security-fail--closed%20limits-f59e0b?style=flat-square" alt="Security: fail-closed limits" /></a>
   <a href="sse/src/lib.rt"><img src="https://img.shields.io/badge/dependencies-zero-6366f1?style=flat-square" alt="Zero Dependencies" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-64748b?style=flat-square" alt="License: Apache-2.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="License: MIT" /></a>
 </p>
 
 # rattle-sse
