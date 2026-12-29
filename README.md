@@ -1,3 +1,15 @@
+<p align="center">
+  <img src="assets/banner.png" alt="rattle-sse — Formally Verified Server-Sent Events parser and formatter in Rattle + AnTT" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/anthropics/rattle"><img src="https://img.shields.io/badge/language-Rattle%20%2B%20AnTT-0ea5e9?style=flat-square" alt="Language: Rattle + AnTT" /></a>
+  <a href="SPEC.md"><img src="https://img.shields.io/badge/proofs-%23!%5Btotal%5D%20%C2%B7%200%20unsafe-10b981?style=flat-square" alt="Proofs: total, 0 unsafe" /></a>
+  <a href="SPEC.md"><img src="https://img.shields.io/badge/security-fail--closed%20limits-f59e0b?style=flat-square" alt="Security: fail-closed limits" /></a>
+  <a href="sse/src/lib.rt"><img src="https://img.shields.io/badge/dependencies-zero-6366f1?style=flat-square" alt="Zero Dependencies" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-64748b?style=flat-square" alt="License: Apache-2.0" /></a>
+</p>
+
 # rattle-sse
 
 A zero-dependency, transport-agnostic, resource-bounded **Server-Sent Events (SSE)** streaming parser and wire formatter written in [Rattle](https://github.com/anthropics/rattle) with machine-checked proofs in AnTT.
@@ -10,6 +22,7 @@ It operates strictly on byte chunks (`&[u8]`) rather than owning sockets, HTTP, 
 
 | Path | Purpose |
 | :--- | :--- |
+| [assets/banner.png](assets/banner.png) / [banner.svg](assets/banner.svg) | 1280×640 repository hero banner & GitHub social preview graphic |
 | [SPEC.md](SPEC.md) | Four-part formal specification (Properties `P1`–`P12`, Assumptions `A1`–`A5`, State Machine, Dependency Semantics) |
 | [sse/src/lib.rt](sse/src/lib.rt) | Pure `#![total]`, zero-`unsafe` SSE streaming parser, `Limits`, formatter, and HTTP header validator |
 | [sse/specs/Lib.antt](sse/specs/Lib.antt) | Executable mathematical specification of the parser state machine, limits, and formatter in AnTT |
