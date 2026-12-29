@@ -1,0 +1,378 @@
+//! Command-line demo and streaming harness for `rattle-sse`.
+//!
+//! Usage:
+//!   sse_cli demo                  # Run a self-contained chunked SSE parse + format demo
+//!   sse_cli parse [CHUNK_SIZE]    # Parse stdin in fixed-size byte chunks (default: 4096)
+//!   sse_cli parse-framed          # Parse framed chunks from stdin: [u32 BE len][bytes]...
+//!   sse_cli format                # Format a single hex-encoded event from stdin to SSE wire bytes
+
+#![targets("x86_64-linux")]
+
+use sse::{Event, FormatError, Parser, format_event, new_parser};
+use std::io::{self, Read, Write};
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = std::env::args();
+    let _prog = args.next();
+    let Some(cmd) = args.next() else {
+        return run_demo();
+    };
+    if cmd == "demo" {
+        run_demo()
+    } else if cmd == "parse" {
+        let chunk_size = match args.next() {
+            Some(s) => match parse_usize(s.as_bytes()) {
+                Some(n) if n > 0 => n,
+                _ => {
+                    eprintln!("invalid chunk size");
+                    return 2;
+                }
+            },
+            None => 4096,
+        };
+        run_parse_fixed(chunk_size)
+    } else if cmd == "parse-framed" {
+        run_parse_framed()
+    } else if cmd == "format" {
+        run_format()
+    } else {
+        eprintln!("usage: sse_cli [demo | parse [CHUNK_SIZE] | parse-framed | format]");
+        2
+    }
+}
+
+#[unconfined]
+fn run_demo() -> u8 {
+    // Simulated network stream with UTF-8 BOM, heartbeat comment, split CRLF,
+    // custom event/id/retry, invalid retry, and multi-line data.
+    let chunks: [&[u8]; 6] = [
+        &[0xEF, 0xBB],
+        &[0xBF, b':', b' ', b'p', b'i', b'n', b'g', b'\r'],
+        &[b'\n', b'\n', b'i', b'd', b':', b' ', b'4', b'2', b'\r', b'\n'],
+        b"event: update\nretry: abc\nretry: 1500\ndata: line 1\r",
+        b"\ndata: line 2\n\ndata: second event\n\n",
+        b"",
+    ];
+
+    let mut parser = new_parser();
+    println!("=== rattle-sse streaming demo ===");
+    for chunk in chunks {
+        let events = parser.feed(chunk);
+        for ev in &events {
+            print_event_human(ev);
+        }
+    }
+
+    println!("=== formatter round-trip ===");
+    let sample = Event {
+        data: to_vec(b"line 1\nline 2"),
+        event: to_vec(b"update"),
+        id: Some(to_vec(b"42")),
+        retry: Some(1500),
+    };
+    match format_event(&sample) {
+        Ok(wire) => {
+            let _ = io::stdout().write_all(wire.as_slice());
+            parser.reset();
+            let parsed = parser.feed(wire.as_slice());
+            println!("round-trip events parsed: {}", parsed.len());
+            0
+        }
+        Err(_) => {
+            eprintln!("unexpected format error");
+            1
+        }
+    }
+}
+
+#[unconfined]
+fn run_parse_fixed(chunk_size: usize) -> u8 {
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() {
+        eprintln!("failed to read stdin");
+        return 2;
+    }
+    let mut parser = new_parser();
+    let mut pos: usize = 0;
+    while pos < input.len() {
+        let rem = input.len() - pos;
+        let step = if rem < chunk_size { rem } else { chunk_size };
+        let events = parser.feed(&input.as_slice()[pos..pos + step]);
+        for ev in &events {
+            print_event_hex(ev);
+        }
+        pos += step;
+    }
+    print_parser_state(&parser);
+    0
+}
+
+#[unconfined]
+fn run_parse_framed() -> u8 {
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() {
+        eprintln!("failed to read stdin");
+        return 2;
+    }
+    let bytes = input.as_slice();
+    let mut parser = new_parser();
+    let mut pos: usize = 0;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 4 {
+            eprintln!("truncated frame length");
+            return 2;
+        }
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        pos += 4;
+        if bytes.len() - pos < len {
+            eprintln!("truncated frame body");
+            return 2;
+        }
+        let events = parser.feed(&bytes[pos..pos + len]);
+        for ev in &events {
+            print_event_hex(ev);
+        }
+        pos += len;
+    }
+    print_parser_state(&parser);
+    0
+}
+
+/// Reads 4 lines from stdin:
+///   line 1: event type as lowercase hex (empty = empty Vec)
+///   line 2: "none" or "some:<hex>"
+///   line 3: "none" or "some:<u64>"
+///   line 4: data payload as lowercase hex
+#[unconfined]
+fn run_format() -> u8 {
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() {
+        eprintln!("failed to read stdin");
+        return 2;
+    }
+    let lines = split_lines(input.as_slice());
+    if lines.len() < 4 {
+        eprintln!("expected 4 lines on stdin");
+        return 2;
+    }
+    let Some(event_bytes) = decode_hex(lines[0].as_slice()) else {
+        eprintln!("bad hex in event");
+        return 2;
+    };
+    let Some(id) = parse_opt_hex(lines[1].as_slice()) else {
+        eprintln!("bad id field");
+        return 2;
+    };
+    let Some(retry) = parse_opt_u64(lines[2].as_slice()) else {
+        eprintln!("bad retry field");
+        return 2;
+    };
+    let Some(data) = decode_hex(lines[3].as_slice()) else {
+        eprintln!("bad hex in data");
+        return 2;
+    };
+
+    let ev = Event {
+        data,
+        event: event_bytes,
+        id,
+        retry,
+    };
+    match format_event(&ev) {
+        Ok(wire) => {
+            if io::stdout().write_all(wire.as_slice()).is_err() {
+                eprintln!("failed to write stdout");
+                return 2;
+            }
+            0
+        }
+        Err(err) => {
+            let msg = match err {
+                FormatError::EmptyEventType => "empty_event_type",
+                FormatError::InvalidEventType => "invalid_event_type",
+                FormatError::InvalidId => "invalid_id",
+                FormatError::InvalidData => "invalid_data",
+            };
+            eprintln!("error: {msg}");
+            1
+        }
+    }
+}
+
+#[unconfined]
+fn print_event_human(ev: &Event) {
+    print!("event=");
+    print_ascii_or_hex(ev.event.as_slice());
+    print!(" id=");
+    match &ev.id {
+        Some(id) => print_ascii_or_hex(id.as_slice()),
+        None => print!("<none>"),
+    }
+    print!(" retry=");
+    match ev.retry {
+        Some(ms) => print!("{ms}ms"),
+        None => print!("<none>"),
+    }
+    print!(" data=");
+    print_ascii_or_hex(ev.data.as_slice());
+    println!();
+}
+
+#[unconfined]
+fn print_ascii_or_hex(bytes: &[u8]) {
+    print!("\"");
+    for &b in bytes {
+        if b == b'\n' {
+            print!("\\n");
+        } else if b == b'\r' {
+            print!("\\r");
+        } else if b >= 0x20 && b <= 0x7E && b != b'"' && b != b'\\' {
+            print!("{}", b as char);
+        } else {
+            print!("\\x{b:02x}");
+        }
+    }
+    print!("\"");
+}
+
+#[unconfined]
+fn print_event_hex(ev: &Event) {
+    print!("EVENT event=");
+    print_hex(ev.event.as_slice());
+    print!(" id=");
+    match &ev.id {
+        Some(id) => {
+            print!("some:");
+            print_hex(id.as_slice());
+        }
+        None => print!("none"),
+    }
+    print!(" retry=");
+    match ev.retry {
+        Some(ms) => print!("some:{ms}"),
+        None => print!("none"),
+    }
+    print!(" data=");
+    print_hex(ev.data.as_slice());
+    println!();
+}
+
+#[unconfined]
+fn print_parser_state(parser: &Parser) {
+    print!("STATE last_id=");
+    match parser.last_event_id() {
+        Some(id) => {
+            print!("some:");
+            print_hex(id.as_slice());
+        }
+        None => print!("none"),
+    }
+    print!(" last_retry=");
+    match parser.last_retry() {
+        Some(ms) => print!("some:{ms}"),
+        None => print!("none"),
+    }
+    println!(
+        " pending_line={} pending_data={}",
+        parser.pending_line_len(),
+        parser.pending_data_len()
+    );
+}
+
+#[unconfined]
+fn print_hex(bytes: &[u8]) {
+    for &b in bytes {
+        print!("{b:02x}");
+    }
+}
+
+fn to_vec(bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_bytes(bytes);
+    v
+}
+
+fn parse_usize(bytes: &[u8]) -> Option<usize> {
+    match sse::parse_retry(bytes) {
+        Some(v) => Some(v as usize),
+        None => None,
+    }
+}
+
+fn split_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for &b in bytes {
+        if b == b'\n' {
+            out.push(cur);
+            cur = Vec::new();
+        } else if b != b'\r' {
+            cur.push(b);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn parse_opt_hex(line: &[u8]) -> Option<Option<Vec<u8>>> {
+    if sse::bytes_eq(line, b"none") {
+        Some(None)
+    } else if line.len() >= 5 && sse::bytes_eq(&line[..5], b"some:") {
+        match decode_hex(&line[5..]) {
+            Some(v) => Some(Some(v)),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn parse_opt_u64(line: &[u8]) -> Option<Option<u64>> {
+    if sse::bytes_eq(line, b"none") {
+        Some(None)
+    } else if line.len() >= 5 && sse::bytes_eq(&line[..5], b"some:") {
+        match sse::parse_retry(&line[5..]) {
+            Some(v) => Some(Some(v)),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8>
+    ensures { (v : ℕ) → result ≡ Some v → v < 16 }
+{
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn decode_hex(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes.len() - i < 2 {
+            break;
+        }
+        let Some(hi) = hex_nibble(bytes[i]) else {
+            return None;
+        };
+        let Some(lo) = hex_nibble(bytes[i + 1]) else {
+            return None;
+        };
+        out.push(hi * 16 + lo);
+        i += 2;
+    }
+    Some(out)
+}

@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sse.crate.given use
+    append_encoded_data-given, append_u64_decimal-given, bytes_eq-given, contains_byte-given,
+    find_byte-given, impl-Parser-feed-given, parse_retry-given
+from Rattle.sse.specs use
+    bytes_eq as spec_bytes_eq, contains_byte as spec_contains_byte, digits_rev_fuel, encode_data,
+    feed_bytes, find_byte as spec_find_byte, find_byte_from, parse_retry as spec_parse_retry,
+    parse_retry_acc
+from RattleGenerated.Prelude use
+    drop, length, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from std.List use reverse
+
+abbrev pub impl-Parser-feed {𝓁} : impl-Parser-feed-given {𝓁, _}
+impl-Parser-feed = record {
+  loop-byte = λ now.
+    let more = feed_bytes now.self.old now.byte-iterator in
+    (more.0 , now.events ++ more.1) ≡ feed_bytes now.args.self.old now.args.chunk.now;
+}
+
+abbrev pub parse_retry {𝓁} : parse_retry-given {𝓁, _}
+parse_retry = record {
+  loop-byte = λ now.
+    parse_retry_acc now.acc now.byte-iterator ≡ spec_parse_retry now.bytes.now;
+}
+
+abbrev pub append_encoded_data {𝓁} : append_encoded_data-given {𝓁, _}
+append_encoded_data = record {
+  loop-byte = λ now.
+    now.out.old ++ encode_data now.byte-iterator ≡ now.args.out.old ++ encode_data now.args.payload.now;
+}
+
+abbrev pub append_u64_decimal {𝓁} : append_u64_decimal-given {𝓁, _}
+append_u64_decimal = record {
+  digits = λ now.
+    (now.rem < 2 ^ 64)
+      × (now.rev ++ digits_rev_fuel 20 now.rem ≡ digits_rev_fuel 20 now.args.value);
+  digits-measure = λ now. now.rem;
+  emit = λ now.
+    (now.i ≤ length now.rev)
+      × (now.out.old ++ reverse (take now.i now.rev) ≡ now.args.out.old ++ reverse now.rev);
+  emit-measure = λ now. now.i;
+}
+
+abbrev pub bytes_eq {𝓁} : bytes_eq-given {𝓁, _}
+bytes_eq = record {
+  cmp = λ now.
+    (now.i ≤ length now.a.now)
+      × (length now.a.now ≡ length now.b.now)
+      × (spec_bytes_eq (drop now.i now.a.now) (drop now.i now.b.now) ≡ spec_bytes_eq now.a.now now.b.now);
+  cmp-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub contains_byte {𝓁} : contains_byte-given {𝓁, _}
+contains_byte = record {
+  loop-byte = λ now.
+    spec_contains_byte now.byte-iterator now.needle ≡ spec_contains_byte now.bytes.now now.needle;
+}
+
+abbrev pub find_byte {𝓁} : find_byte-given {𝓁, _}
+find_byte = record {
+  loop-byte = λ now.
+    (now.i + length now.byte-iterator ≡ length now.bytes.now)
+      × (find_byte_from now.i now.byte-iterator now.needle ≡ spec_find_byte now.bytes.now now.needle);
+}

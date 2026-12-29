@@ -1,0 +1,9 @@
+"""Zero-dependency, formally verified Server-Sent Events (SSE) parser and formatter."""
+
+module(name = "rattle_sse")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "/opt/rattle/rattle",
+)

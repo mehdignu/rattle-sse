@@ -1,0 +1,264 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.sse.crate.needs use
+    append_u64_decimal-emit-preserved-goal, bytes_eq-returns-then-len-len-goal,
+    format_event-returns-goal
+from Rattle.sse.specs use
+    byte_cr, byte_lf, bytes_eq, default_event_type, digits_rev_fuel, feed_bytes, find_byte_from,
+    format_event, format_event_section, format_id_section, format_retry_section, id_invalid,
+    new_parser, process_line, step_byte, step_byte_done
+from Rattle.sse.types use Done, Event, InvalidData, InvalidEventType, Parser
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb,
+    refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from native.List use get_elem?, get_or, length-drop, lengths
+from std.List use append-nil, append_assoc, reverse, reverse-cons
+from std.Path use ap, sym, ◌∙◌
+
+-- Helper lemma: any index returned by `find_byte_from` lies within `[i, i + length xs)`.
+pub find_byte_from_bound :
+    (i : ℕ) (xs : List ℕ) (needle k : ℕ) → find_byte_from i xs needle ≡ Some k
+    → (i ≤ k) × (k < i + length xs)
+find_byte_from_bound i [] needle k eq = grind_qf
+find_byte_from_bound i (x ∷ xs) needle k eq = go (eqb x needle) refl (find_byte_from_bound (i + 1) xs needle k)
+  where
+    go : (hit : Bool) → eqb x needle ≡ hit
+        → (find_byte_from (i + 1) xs needle ≡ Some k → (i + 1 ≤ k) × (k < (i + 1) + length xs))
+        → (i ≤ k) × (k < i + length (x ∷ xs))
+    go true h _ = grind_qf
+    go false h rec =
+        let rest : find_byte_from (i + 1) xs needle ≡ Some k = grind_qf in
+        let ih = rec rest in
+        omega ih
+
+-- Helper lemma: digits_rev_fuel agrees whenever both fuel values exceed the digit count.
+pub digits_rev_fuel_agree :
+    (m n x : ℕ) → x < 10 ^ m → x < 10 ^ n → digits_rev_fuel m x ≡ digits_rev_fuel n x
+digits_rev_fuel_agree zero zero x _ _ = refl
+digits_rev_fuel_agree zero (suc n) x hm _ = grind_qf
+digits_rev_fuel_agree (suc m) zero x _ hn = grind_qf
+digits_rev_fuel_agree (suc m) (suc n) x hm hn =
+    grind (digits_rev_fuel_agree m n (x / 10))
+
+-- Helper lemma: one step of digits_rev_fuel 20 for any u64 value x > 0.
+pub digits_rev_20_step :
+    (x : ℕ) → 0 < x → x < 2 ^ 64
+    → digits_rev_fuel 20 x ≡ (48 + x % 10) ∷ digits_rev_fuel 20 (x / 10)
+digits_rev_20_step x pos small =
+    let step : digits_rev_fuel 20 x ≡ (48 + x % 10) ∷ digits_rev_fuel 19 (x / 10) = grind_qf in
+    let agree : digits_rev_fuel 19 (x / 10) ≡ digits_rev_fuel 20 (x / 10) =
+        digits_rev_fuel_agree 19 20 (x / 10) omega omega in
+    step ∙ ap (λ t. (48 + x % 10) ∷ t) agree
+
+-- Helper lemma: reversing a snoc list puts the last element first.
+pub reverse_snoc : {A : Type 0} (xs : List A) (y : A) → reverse (xs ++ [ y ]) ≡ y ∷ reverse xs
+reverse_snoc [] y = refl
+reverse_snoc (x ∷ xs) y =
+    rw (reverse-cons x (xs ++ [ y ]), reverse-cons x xs, reverse_snoc xs y) refl
+
+-- Helper lemma: `take (i + 1) xs` appends element `i` to `take i xs`.
+pub take_snoc_at :
+    {A : Type 0} (xs : List A) (i : ℕ) (v : A)
+    → get_elem? xs i ≡ Some v → take (i + 1) xs ≡ take i xs ++ [ v ]
+take_snoc_at [] _ _ hit = grind_qf
+take_snoc_at (x ∷ xs) zero v hit = grind_qf
+take_snoc_at (x ∷ xs) (suc i) v hit =
+    let ih = take_snoc_at xs i v grind_qf in
+    let step : suc i + 1 ≡ suc (i + 1) = omega in
+    ap (λ n. take n (x ∷ xs)) step ∙ ap (λ t. x ∷ t) ih
+
+-- Helper lemma: lists of different lengths are never equal under `bytes_eq`.
+pub bytes_eq_len_ne : (a b : List ℕ) → length a ≢ length b → bytes_eq a b ≡ false
+bytes_eq_len_ne [] [] h = absurd (h refl)
+bytes_eq_len_ne [] (_ ∷ _) _ = refl
+bytes_eq_len_ne (_ ∷ _) [] _ = refl
+bytes_eq_len_ne (x ∷ xs) (y ∷ ys) h =
+    let ih = bytes_eq_len_ne xs ys (λ eq. h (ap suc eq)) in
+    grind_qf (ih)
+
+-- =============================================================================
+-- High-level Specification Theorems (traced to SPEC.md)
+-- =============================================================================
+
+-- P2: Chunk-independence (streaming confluence).
+-- Feeding `a` then `b` produces the exact same final state and event sequence as feeding `a ++ b`.
+pub thm_chunk_independence :
+    (s : Parser) (a b : List ℕ) →
+    feed_bytes s (a ++ b) ≡
+      let r1 = feed_bytes s a in
+      let r2 = feed_bytes r1.0 b in
+      (r2.0 , r1.1 ++ r2.1)
+thm_chunk_independence s [] b = refl
+thm_chunk_independence s (x ∷ xs) b =
+    go (step_byte s x).1 refl (thm_chunk_independence (step_byte s x).0 xs b)
+  where
+    go : (emitted : Option Event) → (step_byte s x).1 ≡ emitted →
+        feed_bytes (step_byte s x).0 (xs ++ b) ≡
+          (let r1 = feed_bytes (step_byte s x).0 xs in
+           let r2 = feed_bytes r1.0 b in
+           (r2.0 , r1.1 ++ r2.1)) →
+        feed_bytes s ((x ∷ xs) ++ b) ≡
+          let r1 = feed_bytes s (x ∷ xs) in
+          let r2 = feed_bytes r1.0 b in
+          (r2.0 , r1.1 ++ r2.1)
+    go None h ih = grind (h, ih)
+    go (Some ev) h ih = grind (h, ih, append_assoc)
+
+-- P8a: A line terminator (CR) always drains the incomplete line buffer to [].
+pub thm_cr_drains_line : (s : Parser) → (step_byte_done s byte_cr).0.line ≡ []
+thm_cr_drains_line s = grind_qf
+
+-- P8b: A line terminator (LF without prior CR) always drains the incomplete line buffer to [].
+pub thm_lf_drains_line : (s : Parser) → s.saw_cr ≡ false → (step_byte_done s byte_lf).0.line ≡ []
+thm_lf_drains_line s not_cr = grind_qf
+
+-- P8c: A blank line always drains data, has_data, event_type, and pending_retry.
+pub thm_blank_line_drains_event :
+    (s : Parser) →
+    let next = (process_line s []).0 in
+    (next.«data» ≡ []) × (next.has_data ≡ false) × (next.event_type ≡ []) × (next.pending_retry ≡ None)
+thm_blank_line_drains_event s = grind_qf
+
+-- =============================================================================
+-- Non-Vacuity Witnesses (checked by kernel reduction)
+-- =============================================================================
+
+-- Witness 1: Simple event "data: hi\n\n" dispatches one Event with data="hi", event="message".
+pub witness_simple_event :
+    (feed_bytes new_parser [ 100, 97, 116, 97, 58, 32, 104, 105, 10, 10 ]).1
+      ≡ [ record { «data» = [ 104, 105 ]; event = default_event_type; id = None; retry = None } ]
+witness_simple_event = refl
+
+-- Witness 2: UTF-8 BOM (0xEF 0xBB 0xBF) is stripped cleanly before "data: ok\n\n".
+pub witness_bom_stripped :
+    (feed_bytes new_parser [ 239, 187, 191, 100, 97, 116, 97, 58, 32, 111, 107, 10, 10 ]).1
+      ≡ [ record { «data» = [ 111, 107 ]; event = default_event_type; id = None; retry = None } ]
+witness_bom_stripped = refl
+
+-- Witness 3: Comment heartbeat ": ping\n\n" emits no events.
+pub witness_comment_ignored :
+    (feed_bytes new_parser [ 58, 32, 112, 105, 110, 103, 10, 10 ]).1 ≡ []
+witness_comment_ignored = refl
+
+-- Witness 4: Formatter rejects CR/LF injection in event type and CR in data.
+pub witness_reject_event_injection :
+    format_event (record { «data» = [ 104, 105 ]; event = [ 97, 10, 98 ]; id = None; retry = None })
+      ≡ Err InvalidEventType
+witness_reject_event_injection = refl
+
+pub witness_reject_data_cr :
+    format_event (record { «data» = [ 97, 13, 98 ]; event = default_event_type; id = None; retry = None })
+      ≡ Err InvalidData
+witness_reject_data_cr = refl
+
+-- Witness 5: Concrete round-trip of a formatted custom event (id="42", event="update", data="a\nb", retry=500).
+pub witness_roundtrip_custom :
+    let ev : Event = record {
+        «data» = [ 97, 10, 98 ];
+        event = [ 117, 112, 100, 97, 116, 101 ];
+        id = Some [ 52, 50 ];
+        retry = Some 500;
+    } in
+    elim (format_event ev) [
+        Ok wire ↦ (feed_bytes new_parser wire).1 ≡ [ ev ]
+      | Err _ ↦ [] ≡ [ ev ]
+    ]
+witness_roundtrip_custom = refl
+
+pub ruleset default_tactic = (
+    with_elements,
+    append-nil,
+    append_assoc,
+    drop_next,
+    take_next,
+    find_byte_from_bound,
+    digits_rev_20_step,
+    reverse_snoc
+)
+
+-- =============================================================================
+-- Explicit Goal Answers
+-- =============================================================================
+
+pub bytes_eq-returns-then-len-len {𝓁} : bytes_eq-returns-then-len-len-goal {𝓁}
+bytes_eq-returns-then-len-len known =
+    let ne : length known.args.a.now ≢ length known.args.b.now =
+        λ eq. known.if-len-len.is (grind_qf (known.len.ensures.value, known.len-2.ensures.value, eq)) in
+    sym (bytes_eq_len_ne known.args.a.now known.args.b.now ne)
+
+pub append_u64_decimal-emit-preserved {𝓁} : append_u64_decimal-emit-preserved-goal {𝓁}
+append_u64_decimal-emit-preserved known =
+    let rev = known.digits.rev in
+    let k = known.i.result in
+    let v = known.element-value.value in
+    let hit : get_elem? rev k ≡ Some v =
+        grind (with_elements, known.deref.ensures.value, known.element-value.is) in
+    let tk : take (k + 1) rev ≡ take k rev ++ [ v ] = take_snoc_at rev k v hit in
+    let eq_i : known.emit.i ≡ k + 1 = omega (known.emit-test.is, known.i.is) in
+    let rev_step : reverse (take known.emit.i rev) ≡ v ∷ reverse (take k rev) =
+        ap (λ n. reverse (take n rev)) eq_i ∙ ap reverse tk ∙ reverse_snoc (take k rev) v in
+    (omega , grind (rev_step, known.emit.invariant.1, known.push-3.ensures.value, append_assoc))
+
+pub format_event-returns {𝓁} : format_event-returns-goal {𝓁}
+format_event-returns known =
+    let id_ok : id_invalid known.args.event.now.id ≡ false =
+        elim known.after-match-id.branch [
+            inl way ↦ grind_qf (
+                way.in-Some.is,
+                way.as_slice-id_bytes.ensures.value,
+                way.contains_byte-in-Some.ensures.value,
+                way.if-contains_byte-in-Some.is,
+                way.contains_byte-else-contains_byte-2.ensures.value,
+                way.if-contains_byte-else-contains_byte-2.is,
+                way.contains_byte-else-contains_byte-3.ensures.value,
+                way.if-contains_byte-else-contains_byte-3.is)
+          | inr way ↦ grind_qf (way.in-None.is)
+        ] in
+    let step_id : known.after-match-id-2.out ≡ format_id_section known.args.event.now.id =
+        elim known.after-match-id-2.branch [
+            inl way ↦ grind (
+                way.in-Some-id.is,
+                way.out-is,
+                known.new-out.ensures.value,
+                way.extend_from_bytes.ensures.value,
+                way.as_slice-in-Some.ensures.value,
+                way.extend_from_bytes-in-Some.ensures.value,
+                way.push.ensures.value,
+                append_assoc)
+          | inr way ↦ grind_qf (way.in-None-id.is, way.out-is, known.new-out.ensures.value)
+        ] in
+    let step_ev : known.if-not-bytes_eq.out ≡ known.after-match-id-2.out ++ format_event_section known.args.event.now.event =
+        elim known.if-not-bytes_eq.branch [
+            inl way ↦ grind (
+                known.as_slice-3.ensures.value,
+                known.bytes_eq.ensures.value,
+                way.if-not-bytes_eq.is,
+                way.out-is,
+                way.extend_from_bytes-then-not-bytes_eq.ensures.value,
+                way.as_slice-then-not-bytes_eq.ensures.value,
+                way.extend_from_bytes-then-not-bytes_eq-2.ensures.value,
+                way.push-then-not-bytes_eq.ensures.value,
+                append_assoc)
+          | inr way ↦ grind (
+                known.as_slice-3.ensures.value,
+                known.bytes_eq.ensures.value,
+                way.if-not-bytes_eq.is,
+                way.out-is,
+                append-nil)
+        ] in
+    let step_retry : known.after-match-retry.out ≡ known.if-not-bytes_eq.out ++ format_retry_section known.args.event.now.retry =
+        elim known.after-match-retry.branch [
+            inl way ↦ grind (
+                way.in-Some-retry.is,
+                way.out-is,
+                way.extend_from_bytes-in-Some-2.ensures.value,
+                way.append_u64_decimal.ensures.value,
+                way.push-in-Some.ensures.value,
+                append_assoc)
+          | inr way ↦ grind (way.in-None-retry.is, way.out-is, append-nil)
+        ] in
+    grind (id_ok, step_id, step_ev, step_retry, append_assoc)

@@ -1,0 +1,269 @@
+-- Formal mathematical specification of `rattle-sse`.
+-- Every public function in `sse/src/lib.rt` is proven to refine these definitions.
+-- Read this file alongside SPEC.md and the WHATWG HTML EventSource specification.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.sse.types use
+    BomState, Done, EmptyEventType, Event, FormatError, InvalidData, InvalidEventType, InvalidId,
+    Parser, SeenEf, SeenEfBb, Start
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
+    not, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌∷◌, ◌||◌
+from native.List use get_or
+from std.List use reverse
+
+-- Byte constants (ASCII + UTF-8 BOM).
+abbrev pub byte_nul : ℕ
+byte_nul = 0
+
+abbrev pub byte_lf : ℕ
+byte_lf = 10
+
+abbrev pub byte_cr : ℕ
+byte_cr = 13
+
+abbrev pub byte_space : ℕ
+byte_space = 32
+
+abbrev pub byte_zero : ℕ
+byte_zero = 48
+
+abbrev pub byte_nine : ℕ
+byte_nine = 57
+
+abbrev pub byte_colon : ℕ
+byte_colon = 58
+
+abbrev pub bom_0 : ℕ
+bom_0 = 239
+
+abbrev pub bom_1 : ℕ
+bom_1 = 187
+
+abbrev pub bom_2 : ℕ
+bom_2 = 191
+
+-- Canonical field names and prefixes.
+abbrev pub field_data : List ℕ
+field_data = [ 100, 97, 116, 97 ]
+
+abbrev pub field_event : List ℕ
+field_event = [ 101, 118, 101, 110, 116 ]
+
+abbrev pub field_id : List ℕ
+field_id = [ 105, 100 ]
+
+abbrev pub field_retry : List ℕ
+field_retry = [ 114, 101, 116, 114, 121 ]
+
+abbrev pub default_event_type : List ℕ
+default_event_type = [ 109, 101, 115, 115, 97, 103, 101 ]
+
+abbrev pub prefix_id : List ℕ
+prefix_id = [ 105, 100, 58, 32 ]
+
+abbrev pub prefix_event : List ℕ
+prefix_event = [ 101, 118, 101, 110, 116, 58, 32 ]
+
+abbrev pub prefix_retry : List ℕ
+prefix_retry = [ 114, 101, 116, 114, 121, 58, 32 ]
+
+abbrev pub prefix_data : List ℕ
+prefix_data = [ 100, 97, 116, 97, 58, 32 ]
+
+abbrev pub lf_prefix_data : List ℕ
+lf_prefix_data = [ 10, 100, 97, 116, 97, 58, 32 ]
+
+abbrev pub u64_max_div_10 : ℕ
+u64_max_div_10 = 1844674407370955161
+
+abbrev pub u64_max_mod_10 : ℕ
+u64_max_mod_10 = 5
+
+-- List helper specifications.
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq [] [] = true
+bytes_eq (x ∷ xs) (y ∷ ys) = eqb x y && bytes_eq xs ys
+bytes_eq _ _ = false
+
+abbrev pub contains_byte : List ℕ → ℕ → Bool
+contains_byte [] _ = false
+contains_byte (b ∷ rest) needle = cond (eqb b needle) true (contains_byte rest needle)
+
+abbrev pub find_byte_from : ℕ → List ℕ → ℕ → Option ℕ
+find_byte_from _ [] _ = None
+find_byte_from i (b ∷ rest) needle =
+    cond (eqb b needle) (Some i) (find_byte_from (i + 1) rest needle)
+
+abbrev pub find_byte : List ℕ → ℕ → Option ℕ
+find_byte xs needle = find_byte_from 0 xs needle
+
+-- Decimal retry parsing (ASCII digits only, no overflow past u64::MAX).
+abbrev pub parse_retry_acc : ℕ → List ℕ → Option ℕ
+parse_retry_acc acc [] = Some acc
+parse_retry_acc acc (b ∷ rest) =
+    cond (ltb b byte_zero || ltb byte_nine b)
+      None
+      (let digit = b - byte_zero in
+       cond (ltb u64_max_div_10 acc || (eqb acc u64_max_div_10 && ltb u64_max_mod_10 digit))
+         None
+         (parse_retry_acc (acc * 10 + digit) rest))
+
+abbrev pub parse_retry : List ℕ → Option ℕ
+parse_retry [] = None
+parse_retry (b ∷ rest) = parse_retry_acc 0 (b ∷ rest)
+
+-- Decimal formatting (20 digits suffice for every u64 < 2^64 < 10^20).
+abbrev pub digits_rev_fuel : ℕ → ℕ → List ℕ
+digits_rev_fuel zero _ = []
+digits_rev_fuel (suc fuel) x =
+    cond (eqb x 0) [] ((byte_zero + x % 10) ∷ digits_rev_fuel fuel (x / 10))
+
+abbrev pub format_u64 : ℕ → List ℕ
+format_u64 n = cond (eqb n 0) [ byte_zero ] (reverse (digits_rev_fuel 20 n))
+
+-- Initial parser state.
+abbrev pub new_parser : Parser
+new_parser = record {
+    bom = Start;
+    saw_cr = false;
+    line = [];
+    «data» = [];
+    has_data = false;
+    event_type = [];
+    last_event_id = None;
+    pending_retry = None;
+    last_retry = None;
+}
+
+-- Field application on a parsed (field, value) pair.
+abbrev pub apply_field : Parser → List ℕ → List ℕ → Parser
+apply_field s field val =
+    cond (bytes_eq field field_data)
+      (record s {
+          «data» = cond s.has_data (s.«data» ++ [ byte_lf ] ++ val) (s.«data» ++ val);
+          has_data = true;
+      })
+      (cond (bytes_eq field field_event)
+        (record s { event_type = val })
+        (cond (bytes_eq field field_id)
+          (cond (contains_byte val byte_nul) s (record s { last_event_id = Some val }))
+          (cond (bytes_eq field field_retry)
+            (elim (parse_retry val) [
+                None ↦ s
+              | Some ms ↦ record s { pending_retry = Some ms; last_retry = Some ms }
+            ])
+            s)))
+
+-- Strip a single leading ASCII space from a field value.
+abbrev pub strip_leading_space : List ℕ → List ℕ
+strip_leading_space raw =
+    cond (not (eqb (length raw) 0) && eqb (get_or raw 0 0) byte_space)
+      (drop 1 raw)
+      raw
+
+-- Complete line processing: blank line dispatches, leading ':' is a comment, else field.
+abbrev pub process_line : Parser → List ℕ → Parser × Option Event
+process_line s line =
+    cond (eqb (length line) 0)
+      (let cleared = record s { «data» = []; has_data = false; event_type = []; pending_retry = None } in
+       cond s.has_data
+         (cleared ,
+          Some (record {
+              «data» = s.«data»;
+              event = cond (eqb (length s.event_type) 0) default_event_type s.event_type;
+              id = s.last_event_id;
+              retry = s.pending_retry;
+          }))
+         (cleared , None))
+      (cond (eqb (get_or line 0 0) byte_colon)
+        (s , None)
+        (elim (find_byte line byte_colon) [
+            Some colon ↦
+              (apply_field s (take colon line) (strip_leading_space (drop (colon + 1) line)) , None)
+          | None ↦
+              (apply_field s line [] , None)
+        ]))
+
+-- Byte processing after BOM state has resolved to Done.
+abbrev pub step_byte_done : Parser → ℕ → Parser × Option Event
+step_byte_done s b =
+    cond (eqb b byte_lf)
+      (cond s.saw_cr
+        (record s { saw_cr = false } , None)
+        (process_line (record s { line = [] }) s.line))
+      (cond (eqb b byte_cr)
+        (process_line (record s { saw_cr = true; line = [] }) s.line)
+        (record s { saw_cr = false; line = s.line ++ [ b ] } , None))
+
+-- Full single-byte transition including leading UTF-8 BOM stripping.
+abbrev pub step_byte : Parser → ℕ → Parser × Option Event
+step_byte s b =
+    elim s.bom [
+        Start ↦
+          cond (eqb b bom_0)
+            (record s { bom = SeenEf } , None)
+            (step_byte_done (record s { bom = Done }) b)
+      | SeenEf ↦
+          cond (eqb b bom_1)
+            (record s { bom = SeenEfBb } , None)
+            (step_byte_done (record s { bom = Done; line = s.line ++ [ bom_0 ] }) b)
+      | SeenEfBb ↦
+          cond (eqb b bom_2)
+            (record s { bom = Done } , None)
+            (step_byte_done (record s { bom = Done; line = s.line ++ [ bom_0 ] ++ [ bom_1 ] }) b)
+      | Done ↦
+          step_byte_done s b
+    ]
+
+-- Streaming chunk transition: fold `step_byte` over a byte list.
+abbrev pub feed_bytes : Parser → List ℕ → Parser × List Event
+feed_bytes s [] = (s , [])
+feed_bytes s (b ∷ rest) =
+    let step = step_byte s b in
+    let more = feed_bytes step.0 rest in
+    elim step.1 [
+        None ↦ more
+      | Some ev ↦ (more.0 , ev ∷ more.1)
+    ]
+
+-- Wire formatter specification.
+abbrev pub encode_data : List ℕ → List ℕ
+encode_data [] = []
+encode_data (b ∷ rest) =
+    cond (eqb b byte_lf) lf_prefix_data [ b ] ++ encode_data rest
+
+abbrev pub format_id_section : Option (List ℕ) → List ℕ
+format_id_section None = []
+format_id_section (Some id) = prefix_id ++ id ++ [ byte_lf ]
+
+abbrev pub format_event_section : List ℕ → List ℕ
+format_event_section ev =
+    cond (bytes_eq ev default_event_type) [] (prefix_event ++ ev ++ [ byte_lf ])
+
+abbrev pub format_retry_section : Option ℕ → List ℕ
+format_retry_section None = []
+format_retry_section (Some ms) = prefix_retry ++ format_u64 ms ++ [ byte_lf ]
+
+abbrev pub id_invalid : Option (List ℕ) → Bool
+id_invalid None = false
+id_invalid (Some id) =
+    contains_byte id byte_cr || contains_byte id byte_lf || contains_byte id byte_nul
+
+abbrev pub format_event : Event → Result (List ℕ) FormatError
+format_event ev =
+    cond (eqb (length ev.event) 0)
+      (Err EmptyEventType)
+      (cond (contains_byte ev.event byte_cr || contains_byte ev.event byte_lf)
+        (Err InvalidEventType)
+        (cond (id_invalid ev.id)
+          (Err InvalidId)
+          (cond (contains_byte ev.«data» byte_cr)
+            (Err InvalidData)
+            (Ok (format_id_section ev.id
+              ++ format_event_section ev.event
+              ++ format_retry_section ev.retry
+              ++ prefix_data
+              ++ encode_data ev.«data»
+              ++ [ byte_lf ]
+              ++ [ byte_lf ])))))

@@ -1,0 +1,476 @@
+//! Zero-dependency, formally verified Server-Sent Events (SSE) streaming parser and formatter.
+//!
+//! `specs/Lib.antt` gives the mathematical specification for every public type and function.
+//! Every function in this crate is `#![total]`: it terminates, never panics, never accesses
+//! memory out of bounds, and contains no `unsafe` code.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::mem::replace;
+
+const BYTE_NUL: u8 = 0x00;
+const BYTE_LF: u8 = 0x0A;
+const BYTE_CR: u8 = 0x0D;
+const BYTE_SPACE: u8 = 0x20;
+const BYTE_ZERO: u8 = 0x30;
+const BYTE_NINE: u8 = 0x39;
+const BYTE_COLON: u8 = 0x3A;
+const BOM_0: u8 = 0xEF;
+const BOM_1: u8 = 0xBB;
+const BOM_2: u8 = 0xBF;
+
+const FIELD_DATA: [u8; 4] = [b'd', b'a', b't', b'a'];
+const FIELD_EVENT: [u8; 5] = [b'e', b'v', b'e', b'n', b't'];
+const FIELD_ID: [u8; 2] = [b'i', b'd'];
+const FIELD_RETRY: [u8; 5] = [b'r', b'e', b't', b'r', b'y'];
+const DEFAULT_EVENT: [u8; 7] = [b'm', b'e', b's', b's', b'a', b'g', b'e'];
+
+const PREFIX_ID: [u8; 4] = [b'i', b'd', b':', b' '];
+const PREFIX_EVENT: [u8; 7] = [b'e', b'v', b'e', b'n', b't', b':', b' '];
+const PREFIX_RETRY: [u8; 7] = [b'r', b'e', b't', b'r', b'y', b':', b' '];
+const PREFIX_DATA: [u8; 6] = [b'd', b'a', b't', b'a', b':', b' '];
+const LF_PREFIX_DATA: [u8; 7] = [BYTE_LF, b'd', b'a', b't', b'a', b':', b' '];
+
+const U64_MAX_DIV_10: u64 = 1_844_674_407_370_955_161;
+const U64_MAX_MOD_10: u64 = 5;
+
+/// A single parsed or serializable Server-Sent Event.
+#[derive(Drop)]
+pub struct Event {
+    /// Event payload (multiple `data:` lines joined with `\n`).
+    pub data: Vec<u8>,
+    /// Event type (defaults to `"message"` when omitted or empty on the wire).
+    pub event: Vec<u8>,
+    /// Last event ID snapshot at dispatch time (persists across events if omitted).
+    pub id: Option<Vec<u8>>,
+    /// Reconnection delay in milliseconds if a valid `retry:` field appeared in this event block.
+    pub retry: Option<u64>,
+}
+
+/// Errors returned by `format_event` when an `Event` cannot be represented cleanly on the wire.
+#[derive(Clone, Copy)]
+pub enum FormatError {
+    /// `event.event` is empty and cannot round-trip cleanly without normalizing to `"message"`.
+    EmptyEventType,
+    /// `event.event` contains CR (`\r`) or LF (`\n`).
+    InvalidEventType,
+    /// `event.id` contains CR (`\r`), LF (`\n`), or NUL (`\0`).
+    InvalidId,
+    /// `event.data` contains CR (`\r`), which cannot survive SSE line-ending normalization.
+    InvalidData,
+}
+
+/// Tracks stripping of a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`) across arbitrary chunk splits.
+#[derive(Clone, Copy)]
+pub enum BomState {
+    Start,
+    SeenEf,
+    SeenEfBb,
+    Done,
+}
+
+/// Transport-agnostic streaming Server-Sent Events parser.
+#[derive(Drop)]
+pub struct Parser {
+    pub bom: BomState,
+    pub saw_cr: bool,
+    pub line: Vec<u8>,
+    pub data: Vec<u8>,
+    pub has_data: bool,
+    pub event_type: Vec<u8>,
+    pub last_event_id: Option<Vec<u8>>,
+    pub pending_retry: Option<u64>,
+    pub last_retry: Option<u64>,
+}
+
+/// Returns the default SSE event type (`b"message"`).
+pub fn default_event_type() -> Vec<u8>
+    ensures { result ≡ specs.default_event_type }
+{
+    clone_bytes(&DEFAULT_EVENT)
+}
+
+impl Event {
+    /// Constructs a new `Event` with the default `"message"` type and no `id` or `retry`.
+    pub fn new(payload: Vec<u8>) -> Event
+        ensures {
+            result ≡ record {
+                «data» = payload;
+                event = specs.default_event_type;
+                id = None;
+                retry = None;
+            }
+        }
+    {
+        Event {
+            data: payload,
+            event: default_event_type(),
+            id: None,
+            retry: None,
+        }
+    }
+}
+
+/// Creates a new SSE streaming parser.
+pub fn new_parser() -> Parser
+    ensures { result ≡ specs.new_parser }
+{
+    Parser::new()
+}
+
+impl Parser {
+    /// Creates a new parser positioned at the start of an SSE byte stream.
+    pub fn new() -> Parser
+        ensures { result ≡ specs.new_parser }
+    {
+        Parser {
+            bom: BomState::Start,
+            saw_cr: false,
+            line: Vec::new(),
+            data: Vec::new(),
+            has_data: false,
+            event_type: Vec::new(),
+            last_event_id: None,
+            pending_retry: None,
+            last_retry: None,
+        }
+    }
+
+    /// Resets all internal buffers and state back to `Parser::new()`.
+    pub fn reset(&mut self)
+        ensures { self.new ≡ specs.new_parser }
+    {
+        *self = Parser::new();
+    }
+
+    /// Returns a copy of the last seen valid event ID, if any.
+    pub fn last_event_id(&self) -> Option<Vec<u8>>
+        ensures { result ≡ self.now.last_event_id }
+    {
+        clone_opt_bytes(&self.last_event_id)
+    }
+
+    /// Returns the most recent valid `retry:` reconnection time in milliseconds, if any.
+    pub fn last_retry(&self) -> Option<u64>
+        ensures { result ≡ self.now.last_retry }
+    {
+        self.last_retry
+    }
+
+    /// Returns the current number of bytes buffered in the incomplete line buffer.
+    pub fn pending_line_len(&self) -> usize
+        ensures { result ≡ length self.now.line }
+    {
+        self.line.len()
+    }
+
+    /// Returns the current number of bytes buffered in the pending event payload buffer.
+    pub fn pending_data_len(&self) -> usize
+        ensures { result ≡ length self.now.«data» }
+    {
+        self.data.len()
+    }
+
+    /// Feeds an arbitrary byte chunk into the parser and returns all completed events.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<Event>
+        ensures state { self.new ≡ (specs.feed_bytes self.old chunk.now).0 }
+        ensures events { result ≡ (specs.feed_bytes self.old chunk.now).1 }
+    {
+        let mut events = Vec::new();
+        for &byte in chunk {
+            if let Some(ev) = self.step_byte(byte) {
+                events.push(ev);
+            }
+        }
+        events
+    }
+
+    /// Feeds a single byte into the parser, advancing its state machine.
+    pub fn step_byte(&mut self, byte: u8) -> Option<Event>
+        ensures state { self.new ≡ (specs.step_byte self.old byte).0 }
+        ensures event { result ≡ (specs.step_byte self.old byte).1 }
+    {
+        match self.bom {
+            BomState::Start => {
+                if byte == BOM_0 {
+                    self.bom = BomState::SeenEf;
+                    None
+                } else {
+                    self.bom = BomState::Done;
+                    self.step_byte_done(byte)
+                }
+            }
+            BomState::SeenEf => {
+                if byte == BOM_1 {
+                    self.bom = BomState::SeenEfBb;
+                    None
+                } else {
+                    self.bom = BomState::Done;
+                    self.line.push(BOM_0);
+                    self.step_byte_done(byte)
+                }
+            }
+            BomState::SeenEfBb => {
+                self.bom = BomState::Done;
+                if byte == BOM_2 {
+                    None
+                } else {
+                    self.line.push(BOM_0);
+                    self.line.push(BOM_1);
+                    self.step_byte_done(byte)
+                }
+            }
+            BomState::Done => self.step_byte_done(byte),
+        }
+    }
+
+    fn step_byte_done(&mut self, byte: u8) -> Option<Event>
+        ensures state { self.new ≡ (specs.step_byte_done self.old byte).0 }
+        ensures event { result ≡ (specs.step_byte_done self.old byte).1 }
+    {
+        if byte == BYTE_LF {
+            if self.saw_cr {
+                self.saw_cr = false;
+                None
+            } else {
+                let completed = replace(&mut self.line, Vec::new());
+                self.process_line(completed.as_slice())
+            }
+        } else if byte == BYTE_CR {
+            self.saw_cr = true;
+            let completed = replace(&mut self.line, Vec::new());
+            self.process_line(completed.as_slice())
+        } else {
+            self.saw_cr = false;
+            self.line.push(byte);
+            None
+        }
+    }
+
+    fn process_line(&mut self, line: &[u8]) -> Option<Event>
+        ensures state { self.new ≡ (specs.process_line self.old line.now).0 }
+        ensures event { result ≡ (specs.process_line self.old line.now).1 }
+    {
+        if line.is_empty() {
+            let pending_event = replace(&mut self.event_type, Vec::new());
+            let retry = replace(&mut self.pending_retry, None);
+            let data = replace(&mut self.data, Vec::new());
+            if self.has_data {
+                self.has_data = false;
+                let event = if pending_event.is_empty() {
+                    default_event_type()
+                } else {
+                    pending_event
+                };
+                let id = clone_opt_bytes(&self.last_event_id);
+                Some(Event {
+                    data,
+                    event,
+                    id,
+                    retry,
+                })
+            } else {
+                None
+            }
+        } else if line[0] == BYTE_COLON {
+            None
+        } else {
+            let (field, val) = match find_byte(line, BYTE_COLON) {
+                Some(colon) => {
+                    let raw = &line[colon + 1..];
+                    let stripped = if !raw.is_empty() && raw[0] == BYTE_SPACE {
+                        &raw[1..]
+                    } else {
+                        raw
+                    };
+                    (&line[..colon], stripped)
+                }
+                None => (line, &line[0..0]),
+            };
+            self.apply_field(field, val);
+            None
+        }
+    }
+
+    fn apply_field(&mut self, field: &[u8], val: &[u8])
+        ensures { self.new ≡ specs.apply_field self.old field.now val.now }
+    {
+        if bytes_eq(field, &FIELD_DATA) {
+            if self.has_data {
+                self.data.push(BYTE_LF);
+            }
+            self.data.extend_from_bytes(val);
+            self.has_data = true;
+        } else if bytes_eq(field, &FIELD_EVENT) {
+            self.event_type = clone_bytes(val);
+        } else if bytes_eq(field, &FIELD_ID) {
+            if !contains_byte(val, BYTE_NUL) {
+                self.last_event_id = Some(clone_bytes(val));
+            }
+        } else if bytes_eq(field, &FIELD_RETRY) {
+            if let Some(ms) = parse_retry(val) {
+                self.pending_retry = Some(ms);
+                self.last_retry = Some(ms);
+            }
+        }
+    }
+}
+
+/// Parses an ASCII decimal `retry:` value without panicking or overflowing `u64`.
+pub fn parse_retry(bytes: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.parse_retry bytes.now }
+{
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &byte in bytes {
+        if byte < BYTE_ZERO || byte > BYTE_NINE {
+            return None;
+        }
+        let digit = (byte - BYTE_ZERO) as u64;
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && digit > U64_MAX_MOD_10) {
+            return None;
+        }
+        acc = acc * 10 + digit;
+    }
+    Some(acc)
+}
+
+/// Serializes an `Event` into valid SSE wire format, rejecting framing-breaking inputs.
+pub fn format_event(event: &Event) -> Result<Vec<u8>, FormatError>
+    ensures { result ≡ specs.format_event event.now }
+{
+    if event.event.is_empty() {
+        return Err(FormatError::EmptyEventType);
+    }
+    if contains_byte(event.event.as_slice(), BYTE_CR) || contains_byte(event.event.as_slice(), BYTE_LF) {
+        return Err(FormatError::InvalidEventType);
+    }
+    if let Some(id) = &event.id {
+        let id_bytes = id.as_slice();
+        if contains_byte(id_bytes, BYTE_CR)
+            || contains_byte(id_bytes, BYTE_LF)
+            || contains_byte(id_bytes, BYTE_NUL)
+        {
+            return Err(FormatError::InvalidId);
+        }
+    }
+    if contains_byte(event.data.as_slice(), BYTE_CR) {
+        return Err(FormatError::InvalidData);
+    }
+
+    let mut out = Vec::new();
+    if let Some(id) = &event.id {
+        out.extend_from_bytes(&PREFIX_ID);
+        out.extend_from_bytes(id.as_slice());
+        out.push(BYTE_LF);
+    }
+    if !bytes_eq(event.event.as_slice(), &DEFAULT_EVENT) {
+        out.extend_from_bytes(&PREFIX_EVENT);
+        out.extend_from_bytes(event.event.as_slice());
+        out.push(BYTE_LF);
+    }
+    if let Some(ms) = event.retry {
+        out.extend_from_bytes(&PREFIX_RETRY);
+        append_u64_decimal(&mut out, ms);
+        out.push(BYTE_LF);
+    }
+    out.extend_from_bytes(&PREFIX_DATA);
+    append_encoded_data(&mut out, event.data.as_slice());
+    out.push(BYTE_LF);
+    out.push(BYTE_LF);
+    Ok(out)
+}
+
+fn append_encoded_data(out: &mut Vec<u8>, payload: &[u8])
+    ensures { out.new ≡ out.old ++ specs.encode_data payload.now }
+{
+    for &byte in payload {
+        if byte == BYTE_LF {
+            out.extend_from_bytes(&LF_PREFIX_DATA);
+        } else {
+            out.push(byte);
+        }
+    }
+}
+
+fn append_u64_decimal(out: &mut Vec<u8>, value: u64)
+    ensures { out.new ≡ out.old ++ specs.format_u64 value }
+{
+    if value == 0 {
+        out.push(BYTE_ZERO);
+        return;
+    }
+    let mut rev: Vec<u8> = Vec::new();
+    let mut rem: u64 = value;
+    'digits: while rem > 0 {
+        let d = (rem % 10) as u8;
+        rev.push(BYTE_ZERO + d);
+        rem /= 10;
+    }
+    let mut i: usize = rev.len();
+    'emit: while i > 0 {
+        i -= 1;
+        out.push(rev[i]);
+    }
+}
+
+/// Checks byte-slice equality.
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_eq a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'cmp: while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn contains_byte(bytes: &[u8], needle: u8) -> bool
+    ensures { result ≡ specs.contains_byte bytes.now needle }
+{
+    for &byte in bytes {
+        if byte == needle {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize>
+    ensures { result ≡ specs.find_byte bytes.now needle }
+{
+    let mut i: usize = 0;
+    for &byte in bytes {
+        if byte == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn clone_bytes(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_bytes(bytes);
+    out
+}
+
+fn clone_opt_bytes(opt: &Option<Vec<u8>>) -> Option<Vec<u8>>
+    ensures { result ≡ opt.now }
+{
+    match opt {
+        Some(v) => Some(clone_bytes(v.as_slice())),
+        None => None,
+    }
+}
