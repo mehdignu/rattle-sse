@@ -8,13 +8,24 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${RATTLE_IMAGE:-ghcr.io/silent-wolf-labs/swl-rattle:v0.1.2}"
+IMAGE="${RATTLE_IMAGE:-ghcr.io/silent-wolf-labs/swl-rattle:v0.1.2@sha256:3a296da651c65a1b19d22e9a25514bef5b0bac0ef0f8d06722393efd08496d31}"
 CACHE_ROOT="${RATTLE_CACHE_DIR:-$HOME/.cache/swl-rattle}"
 BAZEL_CACHE="$CACHE_ROOT/bazel"
 CHECKED_DIR="$CACHE_ROOT/checked"
 CHECKED_MODE="${RATTLE_CHECKED:-take}"
 
 mkdir -p "$BAZEL_CACHE/home" "$BAZEL_CACHE/out"
+
+DOCKER_ARGS=(
+  --rm
+  --user "$(id -u):$(id -g)"
+  --cap-drop=ALL
+  --security-opt=no-new-privileges
+  -e "HOME=$BAZEL_CACHE/home"
+)
+if [ "${RATTLE_OFFLINE:-0}" = "1" ]; then
+  DOCKER_ARGS+=(--network=none)
+fi
 
 MOUNTS=(
   -v "$REPO_ROOT:$REPO_ROOT"
@@ -44,9 +55,8 @@ fi
 SUBCMD="$1"
 shift
 
-exec docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  -e HOME="$BAZEL_CACHE/home" \
+exec docker run \
+  "${DOCKER_ARGS[@]}" \
   "${MOUNTS[@]}" \
   -w "$REPO_ROOT" \
   "$IMAGE" \

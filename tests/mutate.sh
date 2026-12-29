@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Mutation testing: injects deliberate bugs into `sse/src/lib.rt` and verifies that
-# Rattle's prover rejects EVERY mutation. Restores `sse/src/lib.rt` unconditionally on exit.
+# Mutation testing: injects deliberate correctness and security bugs into `sse/src/lib.rt`
+# and verifies that Rattle's prover rejects EVERY mutation. Restores `sse/src/lib.rt`
+# unconditionally on exit and uses private mktemp files (no predictable /tmp paths).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$REPO_ROOT/sse/src/lib.rt"
 BACKUP="$(mktemp)"
+LOG_FILE="$(mktemp)"
 cp "$SRC" "$BACKUP"
 
 cleanup() {
   cp "$BACKUP" "$SRC"
-  rm -f "$BACKUP"
+  rm -f "$BACKUP" "$LOG_FILE"
 }
 trap cleanup EXIT
 
@@ -32,9 +34,9 @@ open(path, "w", encoding="utf-8").write(text.replace(old, new, 1))
 PY
 
   echo "== Mutation: $name =="
-  if "$REPO_ROOT/scripts/rattle-docker.sh" build //sse >/tmp/rattle-sse-mutation.log 2>&1; then
+  if "$REPO_ROOT/scripts/rattle-docker.sh" build //sse >"$LOG_FILE" 2>&1; then
     echo "FAIL: mutation '$name' unexpectedly PASSED proof check!" >&2
-    tail -n 30 /tmp/rattle-sse-mutation.log >&2
+    tail -n 30 "$LOG_FILE" >&2
     exit 1
   else
     echo "CAUGHT (rejected by prover): $name"
@@ -66,4 +68,23 @@ run_mutation "format_allow_cr_in_data" \
   "if contains_byte(event.data.as_slice(), BYTE_CR) {" \
   "if false && contains_byte(event.data.as_slice(), BYTE_CR) {"
 
-echo "PASS: all 5 mutations were caught and rejected by the prover."
+# 6. Break DoS line-length limit guard
+run_mutation "bypass_max_line_bytes" \
+  "if self.line.len() >= self.limits.max_line_bytes {" \
+  "if false && self.line.len() >= self.limits.max_line_bytes {"
+
+# 7. Break ID memory-amplification limit guard
+run_mutation "bypass_max_id_bytes" \
+  "if val.len() > self.limits.max_id_bytes {" \
+  "if false && val.len() > self.limits.max_id_bytes {"
+
+# 8. Break fail-closed poisoned state check
+run_mutation "bypass_fail_closed_poison" \
+  "if self.is_poisoned() {
+            return None;
+        }" \
+  "if false && self.is_poisoned() {
+            return None;
+        }"
+
+echo "PASS: all 8 correctness and security mutations were caught and rejected by the prover."

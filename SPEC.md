@@ -1,6 +1,6 @@
 # `rattle-sse` Formal Specification
 
-This document defines the contract for `rattle-sse`: a zero-dependency, transport-agnostic **Server-Sent Events (SSE)** streaming parser and wire formatter written in Rattle with machine-checked proofs in AnTT.
+This document defines the contract for `rattle-sse`: a zero-dependency, transport-agnostic, resource-bounded **Server-Sent Events (SSE)** streaming parser and wire formatter written in Rattle with machine-checked proofs in AnTT.
 
 The specification is structured in four parts: **Properties**, **Assumptions**, **Protocol & State Machine**, and **Dependency Semantics**. Every formal proof in `sse/proofs/` and every automated test in `tests/` traces back to the numbered items below.
 
@@ -11,19 +11,19 @@ The specification is structured in four parts: **Properties**, **Assumptions**, 
 ### Safety & Functional Correctness
 
 - **P1 — Exact Reference Refinement:**
-  For every public operation in `sse` (`Parser::new`, `Parser::feed`, `Parser::reset`, `Parser::last_event_id`, `Parser::last_retry`, `Parser::pending_line_len`, `Parser::pending_data_len`, `format_event`, `parse_retry`), the implementation produces the exact output and next parser state defined by the formal specification in `sse/specs/Lib.antt`.
+  For every public operation in `sse` (`Limits::default_limits`, `Parser::new`, `Parser::with_limits`, `Parser::feed`, `Parser::step_byte`, `Parser::reset`, `Parser::limits`, `Parser::error`, `Parser::is_poisoned`, `Parser::last_event_id`, `Parser::last_retry`, `Parser::pending_line_len`, `Parser::pending_data_len`, `format_event`, `parse_retry`, `is_http_header_safe`, `bytes_eq`), the implementation produces the exact output and next parser state defined by `sse/specs/Lib.antt`.
 
 - **P2 — Chunk-Independence (Streaming Confluence):**
-  For any initial parser state `s` and any two byte chunks `a` and `b`:
+  For any initial parser state `s` (including arbitrary `Limits` and error states) and any two byte chunks `a` and `b`:
   ```text
-  let (s1, ev1) = feed_spec(s, a)
-  let (s2, ev2) = feed_spec(s1, b)
-  feed_spec(s, a ++ b) == (s2, ev1 ++ ev2)
+  let (s1, ev1) = feed_bytes(s, a)
+  let (s2, ev2) = feed_bytes(s1, b)
+  feed_bytes(s, a ++ b) == (s2, ev1 ++ ev2)
   ```
-  By induction, partitioning any byte stream into arbitrary chunks—including empty chunks, 1-byte-at-a-time chunks, split `\r\n` sequences, and a split 3-byte UTF-8 BOM (`0xEF`, `0xBB`, `0xBF`)—yields the exact same event stream and final parser state as feeding the entire input in a single call.
+  Partitioning any byte stream into arbitrary chunks—including empty chunks, 1-byte-at-a-time chunks, split `\r\n` sequences, a split 3-byte UTF-8 BOM (`0xEF`, `0xBB`, `0xBF`), and streams that exceed a limit mid-chunk—yields the exact same delivered events, error status, and final parser state as feeding the entire input in one call.
 
-- **P3 — Totality & Memory Safety:**
-  Every function in `sse` is `#![total]`: it always terminates, never panics, never reads or writes out of bounds, never overflows integer arithmetic (including arbitrarily long `retry:` digit sequences), and contains zero `unsafe` blocks and zero axioms.
+- **P3 — Totality, Encapsulation, & Memory Safety:**
+  Every function in `sse` is `#![total]`: it terminates, never panics, never reads or writes out of bounds, never overflows integer arithmetic, and contains zero `unsafe`, `extern`, `asm!`, `#[unconfined]`, `#[partial]`, or axioms. All fields of `Parser` are private so external callers cannot violate internal state invariants.
 
 - **P4 — Misuse-Resistant Formatting (No Wire Framing Injection):**
   `format_event(e)` returns `Err(FormatError)` and refuses to serialize any `Event` that would corrupt SSE framing or fail to round-trip:
@@ -33,67 +33,92 @@ The specification is structured in four parts: **Properties**, **Assumptions**, 
   - `InvalidData` if `e.data` contains CR (`0x0D`).
 
 - **P5 — Single-Event Round-Trip:**
-  For any `Event` `e` accepted by `format_event(e) == Ok(wire)`, feeding `wire` into a fresh `Parser::new()` produces exactly `[e]` with empty pending line and data buffers.
+  For any `Event` `e` accepted by `format_event(e) == Ok(wire)` within configured `Limits`, feeding `wire` into a fresh `Parser` produces `events == [e]`, `error == None`, and empty pending line and data buffers.
 
 - **P6 — Complete State Reset:**
-  For any parser state `s`, calling `s.reset()` produces a state strictly equal to `Parser::new()`—clearing BOM state, pending CR flag, incomplete line buffer, pending `data`, `has_data`, `event_type`, `last_event_id`, `pending_retry`, and `last_retry`.
+  For any parser state `s` (normal or poisoned), `s.reset()` produces a state strictly equal to `Parser::with_limits(s.limits())`—clearing the error status, BOM state, pending CR flag, incomplete line buffer, pending `data`, `has_data`, `event_type`, `last_event_id`, `pending_retry`, and `last_retry`.
 
 - **P7 — Decimal Retry Soundness:**
-  `parse_retry(bytes)` returns `Some(n)` if and only if `bytes` is non-empty, consists exclusively of ASCII digits `0x30..=0x39`, and represents a base-10 value `n <= u64::MAX`. Non-digit bytes, empty input, negative signs, spaces, and overflowing values return `None` without panicking.
+  `parse_retry(bytes)` returns `Some(n)` if and only if `bytes` is non-empty, consists exclusively of ASCII digits `0x30..=0x39`, and represents a base-10 value `n <= u64::MAX`. Non-digit bytes, empty input, signs, whitespace, and overflowing values return `None` without panicking.
 
-### Liveness & Resource Behavior
+### Liveness, Resource Bounds, & Security
 
 - **P8 — Buffer Draining & Progress:**
   - Every line terminator (`\n` when `!saw_cr`, or `\r`) drains `line` to `[]`.
   - Every blank line (`line == []` at a line terminator) drains `data` to `[]`, resets `has_data` to `false`, resets `event_type` to `[]`, and resets `pending_retry` to `None`.
   - Processing a single byte performs bounded work without blocking or I/O.
 
+- **P9 — Fail-Closed Poisoning:**
+  When any resource limit in `Limits` is exceeded (`LineTooLong`, `DataTooLong`, `EventTypeTooLong`, `IdTooLong`), the parser transitions immediately to `error = Some(err)`, drops all retained heap buffers (`line`, `data`, `event_type`, `last_event_id`), and halts processing. All subsequent bytes fed to a poisoned parser are ignored (returning `events = []`, `error = Some(err)`) without mutating state until `reset()` is explicitly called. Silent truncation is never performed, preventing framing/field smuggling.
+
+- **P10 — Hard Memory Bounds & Sanitization Invariant (`ValidParser` / `ValidEvent`):**
+  Starting from `Parser::new()` or `Parser::with_limits(lim)` and feeding any arbitrary byte sequence:
+  - `length(line) <= lim.max_line_bytes`
+  - `length(data) <= lim.max_data_bytes`
+  - `length(event_type) <= lim.max_event_type_bytes`
+  - `last_event_id == Some(id) => length(id) <= lim.max_id_bytes` (bounds per-event ID cloning amplification)
+  - No buffered `line` or `event_type` contains CR or LF; no buffered `data` contains CR; no `last_event_id` contains CR, LF, or NUL.
+  - Every emitted `Event` satisfies `ValidEvent`: non-empty `event` without CR/LF, `data` bounded by `max_data_bytes` without CR, and `id` (if `Some`) bounded by `max_id_bytes` without CR/LF/NUL.
+
+- **P11 — Parsed Events Are Always Safely Formattable:**
+  Every `Event` satisfying `ValidEvent` (and therefore every `Event` emitted by `Parser`) is guaranteed accepted by `format_event` without error.
+
+- **P12 — HTTP Header Value Safety Predicate:**
+  `is_http_header_safe(bytes)` returns `true` iff every byte is HTAB (`0x09`) or visible ASCII / space (`0x20..=0x7E`), which provably guarantees absence of CR, LF, NUL, other control characters, and non-ASCII bytes before forwarding an event ID into an HTTP `Last-Event-ID` header.
+
 ---
 
-## 2. Assumptions
+## 2. Assumptions & Caller Security Responsibilities
 
 Every proof and test holds under the following explicit assumptions:
 
-- **A1 — Byte-Stream Framing:**
-  Input chunks are arbitrary byte slices `&[u8]`. SSE structural delimiters (`\n`, `\r`, `:`, space, ASCII digits, field names) and the UTF-8 BOM (`0xEF 0xBB 0xBF`) are matched at the byte level. Because ASCII bytes `0x00..=0x7F` never appear inside multi-byte UTF-8 sequences, valid UTF-8 payloads split across arbitrary byte boundaries pass through intact without requiring chunks to align on UTF-8 codepoint boundaries.
+- **A1 — Byte-Stream Framing & UTF-8 / NUL Handling:**
+  Input chunks are arbitrary byte slices `&[u8]`. SSE structural delimiters (`\n`, `\r`, `:`, space, ASCII digits, field names) and the UTF-8 BOM (`0xEF 0xBB 0xBF`) are matched at the byte level, so valid UTF-8 characters split across arbitrary chunk boundaries pass through intact. Callers interpreting `Event.data`, `Event.event`, or `Event.id` as text must validate UTF-8 before use and must never pass raw `Event.data` or `Event.event` bytes to NUL-terminated C string APIs (both may legally contain `0x00`).
 
-- **A2 — Heap & Stack Resource Bounds:**
-  Rattle's verification theorem allows a program to abort on stack or heap exhaustion. Untrusted or adversarial peers that stream unbounded bytes without a line terminator or blank line can cause `line` or `data` to grow without bound unless bounded by the caller. Callers reading untrusted network streams are expected to enforce maximum line/event budgets by inspecting `pending_line_len()` and `pending_data_len()` (and capping chunk sizes).
+- **A2 — Bounded Chunk Sizes & Allocator Limits:**
+  While `Limits` strictly bounds all internal parser buffers (`line`, `data`, `event_type`, `last_event_id`), a single gigantic input chunk filled with tiny `data:\n\n` events can still produce up to `chunk.len() / 6` `Event` objects in `FeedOutput.events`, and Rattle's verification theorem permits abort on stack/heap exhaustion. Callers reading untrusted sockets must read in bounded chunks (e.g., 4–16 KiB per `feed()` call) and configure `Limits` appropriate to their memory budget.
 
-- **A3 — Transport & Reconnection Are External:**
-  `sse` performs no socket I/O, HTTP framing, TLS, or automatic reconnection. Callers own transport timeouts, cancellation, and reconnect loops, using `Event.id`, `Parser::last_event_id()`, `Event.retry`, and `Parser::last_retry()` as inputs to their reconnection policy.
+- **A3 — External Transport, Reconnection, & Header/Retry Policies:**
+  `sse` performs no socket I/O, HTTP framing, TLS, or automatic reconnection. Callers implementing reconnect loops must:
+  - Validate `last_event_id()` with `is_http_header_safe` before placing it in an HTTP `Last-Event-ID` header (preventing CTL/header injection).
+  - Clamp `retry` values to a safe `[min_ms, max_ms]` range with jitter before scheduling timers (`retry: 0` could otherwise trigger tight reconnect storms; `retry: u64::MAX` could wedge a client indefinitely).
+  - Note multi-event wire serialization: SSE `id:` is sticky on the wire. Re-serializing `e1(id = Some("x"))` followed by `e2(id = None)` causes downstream parsers to inherit `"x"` for `e2` unless the sender explicitly clears the ID with `id = Some(b"")`.
 
 - **A4 — Sequential Access:**
-  `Parser` is a single-threaded, deterministic state machine requiring `&mut self` for `feed` and `reset`. External synchronization is the caller's responsibility if shared across threads.
+  `Parser` is a single-threaded, deterministic state machine requiring `&mut self` for `feed`, `step_byte`, and `reset`. External synchronization is the caller's responsibility if shared across threads.
 
 - **A5 — Toolchain Trusted Computing Base:**
-  Proof verdicts trust the Rattle compiler frontend, AnTT type checker, x86-64/Linux formal model, and Bazel build execution. When built with `--define checked=take`, Rattle's own logic and standard library proofs are taken from pre-checked release artifacts while `sse` and `cli` remain proved from scratch.
+  Proof verdicts trust the Rattle compiler frontend, AnTT type checker, x86-64/Linux formal model, and Bazel build execution. Container builds pin the toolchain image by immutable SHA-256 digest and drop all Linux capabilities. When built with `--define checked=take`, Rattle's own logic and standard library proofs are taken from SHA-256-verified release artifacts while `sse` and `cli` remain proved from scratch.
 
 ---
 
 ## 3. Protocol & State Machine
 
-### 3.1 Data Model
+### 3.1 Data Model & Default Limits
 
 | Type / Field | Representation | Default / Initial | Semantics |
 | :--- | :--- | :--- | :--- |
-| `Event.data` | `Vec<u8>` | `[]` | Event payload; multiple `data:` lines joined with LF (`0x0A`) |
+| `Limits.max_line_bytes` | `usize` | `65_536` (64 KiB) | Max incomplete line bytes before `LineTooLong` |
+| `Limits.max_data_bytes` | `usize` | `1_048_576` (1 MiB) | Max accumulated `data:` bytes per event before `DataTooLong` |
+| `Limits.max_event_type_bytes` | `usize` | `4_096` (4 KiB) | Max `event:` field bytes before `EventTypeTooLong` |
+| `Limits.max_id_bytes` | `usize` | `4_096` (4 KiB) | Max `id:` field bytes before `IdTooLong` |
+| `Event.data` | `Vec<u8>` | `[]` | Event payload (multiple `data:` lines joined with LF `0x0A`) |
 | `Event.event` | `Vec<u8>` | `b"message"` | Event type (defaults to `b"message"` if omitted or empty) |
 | `Event.id` | `Option<Vec<u8>>` | `None` | Last event ID snapshot at dispatch (persists across events if omitted) |
 | `Event.retry` | `Option<u64>` | `None` | Last valid `retry:` directive within the dispatched event block |
-| `BomState` | `Start \| SeenEf \| SeenEfBb \| Done` | `Start` | Tracks a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`) across chunk boundaries |
-
-Additional parser accessors:
-- `last_event_id(&self) -> Option<&[u8]>`: current persistent event ID (updated even in data-less blocks).
-- `last_retry(&self) -> Option<u64>`: most recent valid reconnection delay seen on the stream (updated even in data-less blocks).
-- `pending_line_len(&self) -> usize` and `pending_data_len(&self) -> usize`: current buffered byte counts for caller resource budgeting.
+| `FeedOutput` | `{ events, error }` | — | Completed events in wire order plus `Option<ParseError>` |
+| `ParseError` | enum | — | `LineTooLong \| DataTooLong \| EventTypeTooLong \| IdTooLong` |
+| `BomState` | enum | `Start` | `Start \| SeenEf \| SeenEfBb \| Done` |
 
 ### 3.2 Byte-Step Transition (`step_byte`)
 
+0. **Fail-Closed Check:**
+   - If `error == Some(_)`, do nothing and return `None`.
+
 1. **Leading UTF-8 BOM (`0xEF 0xBB 0xBF`):**
-   - `Start`: on `0xEF`, transition to `SeenEf` (buffer nothing, emit nothing). Otherwise transition to `Done` and run step 2 on `b`.
-   - `SeenEf`: on `0xBB`, transition to `SeenEfBb`. Otherwise transition to `Done`, append `0xEF` to `line`, and run step 2 on `b`.
-   - `SeenEfBb`: on `0xBF`, transition to `Done` (BOM stripped, emit nothing). Otherwise transition to `Done`, append `0xEF` and `0xBB` to `line`, and run step 2 on `b`.
+   - `Start`: on `0xEF`, transition to `SeenEf`. Otherwise transition to `Done` and run step 2 on `b`.
+   - `SeenEf`: on `0xBB`, transition to `SeenEfBb`. Otherwise transition to `Done`, run bounded `push_line_byte(0xEF)` (aborting immediately if poisoned), and run step 2 on `b`.
+   - `SeenEfBb`: on `0xBF`, transition to `Done` (BOM stripped). Otherwise transition to `Done`, run bounded `push_line_byte(0xEF)` then `push_line_byte(0xBB)` (aborting if either poisons), and run step 2 on `b`.
    - `Done`: run step 2 directly on `b`.
 
 2. **Line Ending Normalization (`\r\n`, `\n`, `\r`):**
@@ -103,48 +128,37 @@ Additional parser accessors:
    - On CR (`0x0D`):
      - Set `saw_cr = true`, take `line` (leaving `[]`), and run step 3 (`process_line`).
    - On any other byte `b`:
-     - Set `saw_cr = false`, push `b` onto `line`, emit `None`.
+     - Set `saw_cr = false`, run bounded `push_line_byte(b)` (poisons with `LineTooLong` if `line.len() >= limits.max_line_bytes`), emit `None`.
 
 3. **Line Processing (`process_line`):**
    - **Blank line (`line == []`):**
-     - Always clear `event_type = []` and take `pending_retry` (resetting it to `None`).
-     - If `has_data == true`:
-       - Take `data` (resetting it to `[]`) and set `has_data = false`.
-       - Set `event` to `b"message"` if `event_type` was empty, else `event_type`.
-       - Emit `Some(Event { data, event, id: clone(last_event_id), retry })`.
-     - Else (`has_data == false`): emit `None`.
+     - Unconditionally clear `data = []`, `event_type = []`, and `pending_retry = None`.
+     - If `has_data == true`: set `has_data = false`, default empty `event_type` to `b"message"`, and emit `Some(Event { data, event, id: clone(last_event_id), retry })`.
+     - Else: emit `None`.
    - **Comment line (`line[0] == b':'`):**
      - Ignore and emit `None`.
    - **Field line:**
-     - Split on the **first** `:` (`0x3A`):
-       - If present at index `k`: `field = line[..k]`, `raw = line[k + 1..]`. If `raw` starts with a single ASCII space (`0x20`), strip that one byte (`val = raw[1..]`); otherwise `val = raw`.
-       - If no `:` is present: `field = line`, `val = []`.
+     - Split on the **first** `:` (`0x3A`); if found, strip at most one leading ASCII space (`0x20`) from the value; if absent, `field = line` and `val = []`.
      - Dispatch on `field`:
-       - `b"data"`: if `has_data`, push `0x0A` (`\n`) to `data`; append `val` to `data`; set `has_data = true`.
-       - `b"event"`: replace `event_type` with `val`.
-       - `b"id"`: if `val` does **not** contain NUL (`0x00`), set `last_event_id = Some(val)`; otherwise ignore.
+       - `b"data"`: check overflow-free `data.len() + extra + val.len() <= max_data_bytes`; poison with `DataTooLong` if exceeded, else append `\n` (when `has_data`) + `val` and set `has_data = true`.
+       - `b"event"`: poison with `EventTypeTooLong` if `val.len() > max_event_type_bytes`, else replace `event_type` with `val`.
+       - `b"id"`: poison with `IdTooLong` if `val.len() > max_id_bytes`; else if `val` does not contain NUL (`0x00`), set `last_event_id = Some(val)`; otherwise ignore.
        - `b"retry"`: if `parse_retry(val) == Some(ms)`, set both `pending_retry = Some(ms)` and `last_retry = Some(ms)`; otherwise ignore.
        - Any other field name: silently ignore.
 
 4. **EOF Semantics:**
-   - An incomplete trailing line or accumulated `data:` lines not terminated by a blank line are **not** dispatched automatically, matching the WHATWG EventSource algorithm.
+   - An incomplete trailing line or accumulated `data:` lines not terminated by a blank line are not dispatched automatically.
 
 ### 3.3 Wire Formatter (`format_event`)
 
 1. Validate `event` per **P4** (return `Err(FormatError)` on violation).
-2. Output buffer `out = []`:
-   - If `event.id` is `Some(id)`: append `b"id: "`, `id`, `b"\n"`.
-   - If `event.event != b"message"`: append `b"event: "`, `event.event`, `b"\n"`.
-   - If `event.retry` is `Some(ms)`: append `b"retry: "`, base-10 ASCII digits of `ms`, `b"\n"`.
-   - Append `b"data: "`. For each byte `b` in `event.data`, append `b"\ndata: "` if `b == 0x0A`, else `b`.
-   - Append `b"\n\n"`.
-3. Return `Ok(out)`.
+2. Serialize `id:` (if `Some`), `event:` (if not `b"message"`), `retry:` (if `Some`), one `data: ` line per `\n`-separated segment of `data`, and a trailing blank line (`\n\n`).
 
 ---
 
 ## 4. Dependency Semantics
 
 - **Pure Core (`//sse`):**
-  Depends only on Rattle's verified `@rattle//library/std` (`Vec<u8>`, slices, `Option`, `Result`, `core::mem::replace`). Performs no I/O, no system calls, no randomness, no time reads, and no foreign function calls.
+  Depends only on Rattle's verified `@rattle//library/std` (`Vec<u8>`, slices, `Option`, `Result`, `std::mem::replace`). Performs no I/O, no system calls, no randomness, no time reads, and no foreign function calls.
 - **CLI / Integration Shell (`//cli`):**
-  Marked `#[unconfined]` for stdin/stdout/args I/O. Wraps `//sse` to provide a runnable demonstration and an execution harness for differential, chunk-splitting, and round-trip testing. Its proof verdict covers memory safety of the executable, while functional correctness of parsing and formatting resides in `//sse`.
+  Marked `#[unconfined]` for stdin/stdout/args I/O. Streams stdin incrementally in fixed 4 KiB buffers (`parse` / `parse-limits`), caps frame sizes (`parse-framed`), and bounds metadata reads (`format` / `header-safe`). Its proof verdict covers memory safety of the executable, while functional and security properties of parsing/formatting reside in `//sse`.

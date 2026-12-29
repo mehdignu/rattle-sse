@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Differential, property-based, chunk-splitting, round-trip, and fuzz test suite for `rattle-sse`.
+"""Differential, property-based, chunk-splitting, security-limit, round-trip, and fuzz tests.
 
 Runs the compiled Rattle binary (`sse_cli`) against an independent reference implementation
 of the WHATWG EventSource algorithm and SPEC.md. Formal proofs verify that the Rattle code
 matches `sse/specs/Lib.antt`; this suite independently validates both the specification and
-the compiled executable across edge cases, arbitrary chunk boundaries, and random inputs.
+the compiled executable across edge cases, arbitrary chunk boundaries, resource limits,
+fail-closed poisoning, HTTP header safety, and random inputs.
 """
 
 import random
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 U64_MAX = (1 << 64) - 1
+DEFAULT_LIMITS = (65_536, 1_048_576, 4_096, 4_096)
 
 
 @dataclass(eq=True)
@@ -27,6 +29,7 @@ class Event:
 
 @dataclass(eq=True)
 class ParserSummary:
+    error: Optional[str]
     last_id: Optional[bytes]
     last_retry: Optional[int]
     pending_line: int
@@ -34,11 +37,12 @@ class ParserSummary:
 
 
 class ReferenceSSEParser:
-    """Independent reference implementation of SPEC.md / WHATWG EventSource parsing."""
+    """Independent reference implementation of SPEC.md / WHATWG EventSource parsing with Limits."""
 
-    def __init__(self) -> None:
-        self.bom_buf = bytearray()
-        self.bom_done = False
+    def __init__(self, limits: Tuple[int, int, int, int] = DEFAULT_LIMITS) -> None:
+        self.max_line, self.max_data, self.max_event_type, self.max_id = limits
+        self.error: Optional[str] = None
+        self.bom_state = "start"
         self.saw_cr = False
         self.line = bytearray()
         self.data = bytearray()
@@ -48,32 +52,63 @@ class ReferenceSSEParser:
         self.pending_retry: Optional[int] = None
         self.last_retry: Optional[int] = None
 
+    def _poison(self, err: str) -> None:
+        self.error = err
+        self.bom_state = "done"
+        self.saw_cr = False
+        self.line.clear()
+        self.data.clear()
+        self.has_data = False
+        self.event_type.clear()
+        self.last_id = None
+        self.pending_retry = None
+
+    def _push_line_byte(self, b: int) -> bool:
+        if len(self.line) >= self.max_line:
+            self._poison("line_too_long")
+            return False
+        self.line.append(b)
+        return True
+
     def feed(self, chunk: bytes) -> List[Event]:
         events: List[Event] = []
         for b in chunk:
-            if not self.bom_done:
-                self.bom_buf.append(b)
-                if self.bom_buf == b"\xef":
-                    continue
-                if self.bom_buf == b"\xef\xbb":
-                    continue
-                self.bom_done = True
-                if self.bom_buf == b"\xef\xbb\xbf":
-                    self.bom_buf.clear()
-                    continue
-                pending = bytes(self.bom_buf)
-                self.bom_buf.clear()
-                for pb in pending:
-                    ev = self._step_byte(pb)
-                    if ev is not None:
-                        events.append(ev)
-                continue
+            if self.error is not None:
+                break
             ev = self._step_byte(b)
             if ev is not None:
                 events.append(ev)
         return events
 
     def _step_byte(self, b: int) -> Optional[Event]:
+        if self.error is not None:
+            return None
+        if self.bom_state == "start":
+            if b == 0xEF:
+                self.bom_state = "ef"
+                return None
+            self.bom_state = "done"
+            return self._step_byte_done(b)
+        if self.bom_state == "ef":
+            if b == 0xBB:
+                self.bom_state = "efbb"
+                return None
+            self.bom_state = "done"
+            if not self._push_line_byte(0xEF):
+                return None
+            return self._step_byte_done(b)
+        if self.bom_state == "efbb":
+            self.bom_state = "done"
+            if b == 0xBF:
+                return None
+            if not self._push_line_byte(0xEF):
+                return None
+            if not self._push_line_byte(0xBB):
+                return None
+            return self._step_byte_done(b)
+        return self._step_byte_done(b)
+
+    def _step_byte_done(self, b: int) -> Optional[Event]:
         if b == 0x0A:
             if self.saw_cr:
                 self.saw_cr = False
@@ -87,7 +122,7 @@ class ReferenceSSEParser:
             self.line.clear()
             return self._process_line(line)
         self.saw_cr = False
-        self.line.append(b)
+        self._push_line_byte(b)
         return None
 
     def _process_line(self, line: bytes) -> Optional[Event]:
@@ -96,10 +131,10 @@ class ReferenceSSEParser:
             self.event_type.clear()
             retry = self.pending_retry
             self.pending_retry = None
-            if not self.has_data:
-                return None
             payload = bytes(self.data)
             self.data.clear()
+            if not self.has_data:
+                return None
             self.has_data = False
             return Event(
                 data=payload,
@@ -120,13 +155,23 @@ class ReferenceSSEParser:
             val = b""
 
         if field == b"data":
+            extra = 1 if self.has_data else 0
+            if len(self.data) + extra + len(val) > self.max_data:
+                self._poison("data_too_long")
+                return None
             if self.has_data:
                 self.data.append(0x0A)
             self.data.extend(val)
             self.has_data = True
         elif field == b"event":
+            if len(val) > self.max_event_type:
+                self._poison("event_type_too_long")
+                return None
             self.event_type = bytearray(val)
         elif field == b"id":
+            if len(val) > self.max_id:
+                self._poison("id_too_long")
+                return None
             if b"\x00" not in val:
                 self.last_id = val
         elif field == b"retry":
@@ -139,6 +184,7 @@ class ReferenceSSEParser:
 
     def summary(self) -> ParserSummary:
         return ParserSummary(
+            error=self.error,
             last_id=self.last_id,
             last_retry=self.last_retry,
             pending_line=len(self.line),
@@ -187,9 +233,11 @@ def parse_cli_output(stdout: bytes) -> Tuple[List[Event], ParserSummary]:
         events.append(Event(data=data_bytes, event=ev_bytes, id=id_bytes, retry=retry_val))
 
     st = dict(tok.split("=", 1) for tok in lines[-1].split()[1:])
+    err_val = None if st["error"] == "none" else st["error"]
     last_id = None if st["last_id"] == "none" else bytes.fromhex(st["last_id"].removeprefix("some:"))
     last_retry = None if st["last_retry"] == "none" else int(st["last_retry"].removeprefix("some:"))
     summary = ParserSummary(
+        error=err_val,
         last_id=last_id,
         last_retry=last_retry,
         pending_line=int(st["pending_line"]),
@@ -198,19 +246,33 @@ def parse_cli_output(stdout: bytes) -> Tuple[List[Event], ParserSummary]:
     return events, summary
 
 
-def run_cli_parse(binary: str, data: bytes, chunk_size: Optional[int] = None) -> Tuple[List[Event], ParserSummary]:
-    cmd = [binary, "parse"] + ([] if chunk_size is None else [str(chunk_size)])
+def run_cli_parse(
+    binary: str,
+    data: bytes,
+    chunk_size: Optional[int] = None,
+    limits: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[List[Event], ParserSummary]:
+    if limits is None:
+        cmd = [binary, "parse"] + ([] if chunk_size is None else [str(chunk_size)])
+    else:
+        cs = 4096 if chunk_size is None else chunk_size
+        cmd = [binary, "parse-limits", *(str(x) for x in limits), str(cs)]
     proc = subprocess.run(cmd, input=data, capture_output=True, timeout=15)
     if proc.returncode != 0:
         raise AssertionError(f"{cmd} exited {proc.returncode}: stderr={proc.stderr!r}")
     return parse_cli_output(proc.stdout)
 
 
-def run_cli_parse_framed(binary: str, chunks: List[bytes]) -> Tuple[List[Event], ParserSummary]:
+def run_cli_parse_framed(
+    binary: str,
+    chunks: List[bytes],
+    limits: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[List[Event], ParserSummary]:
     framed = b"".join(struct.pack(">I", len(c)) + c for c in chunks)
-    proc = subprocess.run([binary, "parse-framed"], input=framed, capture_output=True, timeout=15)
+    cmd = [binary, "parse-framed"] + ([] if limits is None else [str(x) for x in limits])
+    proc = subprocess.run(cmd, input=framed, capture_output=True, timeout=15)
     if proc.returncode != 0:
-        raise AssertionError(f"parse-framed exited {proc.returncode}: stderr={proc.stderr!r}")
+        raise AssertionError(f"{cmd} exited {proc.returncode}: stderr={proc.stderr!r}")
     return parse_cli_output(proc.stdout)
 
 
@@ -271,7 +333,7 @@ def random_chunks(rng: random.Random, data: bytes) -> List[bytes]:
     pos = 0
     while pos < len(data):
         if rng.random() < 0.2:
-            chunks.append(b"")  # empty chunk stress test
+            chunks.append(b"")
         step = rng.choice([1, 1, 2, 3, 5, rng.randint(1, max(1, len(data) - pos))])
         chunks.append(data[pos : pos + step])
         pos += step
@@ -321,13 +383,19 @@ def generate_random_stream(rng: random.Random) -> bytes:
     return b"".join(parts)
 
 
-def check_stream(binary: str, label: str, data: bytes, rng: random.Random) -> None:
-    ref = ReferenceSSEParser()
+def check_stream(
+    binary: str,
+    label: str,
+    data: bytes,
+    rng: random.Random,
+    limits: Optional[Tuple[int, int, int, int]] = None,
+) -> None:
+    ref = ReferenceSSEParser(DEFAULT_LIMITS if limits is None else limits)
     expected_events = ref.feed(data)
     expected_summary = ref.summary()
 
     # 1. Whole-buffer feed
-    got_events, got_summary = run_cli_parse(binary, data)
+    got_events, got_summary = run_cli_parse(binary, data, limits=limits)
     if (got_events, got_summary) != (expected_events, expected_summary):
         raise AssertionError(
             f"[{label}] whole-buffer mismatch:\n"
@@ -336,7 +404,7 @@ def check_stream(binary: str, label: str, data: bytes, rng: random.Random) -> No
         )
 
     # 2. 1-byte-at-a-time chunking
-    got_1b_events, got_1b_summary = run_cli_parse(binary, data, chunk_size=1)
+    got_1b_events, got_1b_summary = run_cli_parse(binary, data, chunk_size=1, limits=limits)
     if (got_1b_events, got_1b_summary) != (expected_events, expected_summary):
         raise AssertionError(
             f"[{label}] 1-byte chunk mismatch:\n"
@@ -346,7 +414,7 @@ def check_stream(binary: str, label: str, data: bytes, rng: random.Random) -> No
 
     # 3. Random framed chunks (including empty chunks)
     chunks = random_chunks(rng, data)
-    got_r_events, got_r_summary = run_cli_parse_framed(binary, chunks)
+    got_r_events, got_r_summary = run_cli_parse_framed(binary, chunks, limits=limits)
     if (got_r_events, got_r_summary) != (expected_events, expected_summary):
         raise AssertionError(
             f"[{label}] random-framed chunk mismatch:\n"
@@ -356,8 +424,80 @@ def check_stream(binary: str, label: str, data: bytes, rng: random.Random) -> No
         )
 
 
+def test_security_limits(binary: str, rng: random.Random) -> int:
+    cases: List[Tuple[str, Tuple[int, int, int, int], bytes, Optional[str], int]] = [
+        # Exact line boundary succeeds; +1 poisons and suppresses subsequent forged events
+        ("line_exact_ok", (11, 64, 16, 16), b"data: 12345\n\n", None, 1),
+        ("line_over_poisons", (11, 64, 16, 16), b"data: 123456\n\ndata: forged\n\n", "line_too_long", 0),
+        ("line_over_after_valid_event", (10, 64, 16, 16), b"data: ok\n\n12345678901\ndata: forged\n\n", "line_too_long", 1),
+        # BOM with tight max_line_bytes (0 and 1): valid BOM passes, partial BOM poisons cleanly
+        ("bom_valid_line_limit_0", (0, 64, 16, 16), b"\xef\xbb\xbf\n\n", None, 0),
+        ("bom_partial_ef_line_limit_0", (0, 64, 16, 16), b"\xefx\n\n", "line_too_long", 0),
+        ("bom_partial_efbb_line_limit_1", (1, 64, 16, 16), b"\xef\xbbx\n\n", "line_too_long", 0),
+        # Data boundary: single line and multi-line newline join
+        ("data_exact_multiline_ok", (64, 5, 16, 16), b"data: ab\ndata: cd\n\n", None, 1),
+        ("data_over_multiline_poisons", (64, 4, 16, 16), b"data: ab\ndata: cd\n\ndata: forged\n\n", "data_too_long", 0),
+        ("data_over_preserves_prior_event", (64, 3, 16, 16), b"data: abc\n\ndata: abcd\n\ndata: forged\n\n", "data_too_long", 1),
+        # Event type boundary
+        ("event_type_exact_ok", (64, 64, 6, 16), b"event: update\ndata: x\n\n", None, 1),
+        ("event_type_over_poisons", (64, 64, 5, 16), b"event: update\ndata: forged\n\n", "event_type_too_long", 0),
+        # ID boundary (anti-amplification defense, including oversized NUL-containing ID)
+        ("id_exact_ok", (64, 64, 16, 4), b"id: 1234\ndata: x\n\n", None, 1),
+        ("id_over_poisons", (64, 64, 16, 4), b"id: 12345\ndata: forged\n\n", "id_too_long", 0),
+        ("id_over_with_nul_still_poisons", (64, 64, 16, 4), b"id: 12\x00345\ndata: forged\n\n", "id_too_long", 0),
+    ]
+
+    for label, limits, data, expected_err, expected_ev_count in cases:
+        check_stream(binary, f"sec_{label}", data, rng, limits=limits)
+        events, summary = run_cli_parse(binary, data, chunk_size=1, limits=limits)
+        if summary.error != expected_err or len(events) != expected_ev_count:
+            raise AssertionError(
+                f"[{label}] expected error={expected_err!r}, events={expected_ev_count}; "
+                f"got error={summary.error!r}, events={len(events)}"
+            )
+        if expected_err is not None:
+            if summary.pending_line != 0 or summary.pending_data != 0 or summary.last_id is not None:
+                raise AssertionError(f"[{label}] poisoned parser retained state: {summary!r}")
+
+    # Tight-limit fuzzing verifying chunk-independence even across mid-stream limit violations
+    tight_limits = (14, 18, 8, 6)
+    for i in range(40):
+        data = generate_random_stream(rng)
+        check_stream(binary, f"sec_tight_fuzz_{i}", data, rng, limits=tight_limits)
+
+    return len(cases) + 40
+
+
+def test_http_header_safe(binary: str) -> int:
+    # Exhaustive check of every single byte 0x00..=0xFF
+    for b in range(256):
+        expected_safe = (b == 0x09) or (0x20 <= b <= 0x7E)
+        proc = subprocess.run([binary, "header-safe"], input=bytes([b]), capture_output=True, timeout=10)
+        got_safe = proc.returncode == 0 and proc.stdout.strip() == b"safe"
+        if got_safe != expected_safe:
+            raise AssertionError(
+                f"header-safe mismatch for byte 0x{b:02x}: expected={expected_safe}, rc={proc.returncode}, out={proc.stdout!r}"
+            )
+
+    # Multi-byte injection payloads
+    payloads = [
+        (b"", True),
+        (b"event-42\tmeta", True),
+        (b"42\r\nX-Injected: evil", False),
+        (b"42\nCookie: a=b", False),
+        (b"42\x00truncated", False),
+        ("π-utf8".encode("utf-8"), False),
+    ]
+    for data, expected_safe in payloads:
+        proc = subprocess.run([binary, "header-safe"], input=data, capture_output=True, timeout=10)
+        got_safe = proc.returncode == 0 and proc.stdout.strip() == b"safe"
+        if got_safe != expected_safe:
+            raise AssertionError(f"header-safe mismatch for {data!r}: expected={expected_safe}, rc={proc.returncode}")
+
+    return 256 + len(payloads)
+
+
 def test_formatting_and_roundtrips(binary: str, rng: random.Random) -> int:
-    # Reject invalid events (P4)
     invalid_cases = [
         (Event(data=b"hi", event=b"", id=None, retry=None), "empty_event_type"),
         (Event(data=b"hi", event=b"a\nb", id=None, retry=None), "invalid_event_type"),
@@ -374,14 +514,12 @@ def test_formatting_and_roundtrips(binary: str, rng: random.Random) -> int:
                 f"expected format error {expected_err!r} for {ev!r}, got rc={rc} stdout={stdout!r} stderr={stderr!r}"
             )
 
-    # Exact wire-format check matching rattle_sse_project_spec.md
     spec_ev = Event(data=b"line 1\nline 2", event=b"update", id=b"42", retry=None)
     rc, wire, stderr = run_cli_format(binary, spec_ev)
     expected_wire = b"id: 42\nevent: update\ndata: line 1\ndata: line 2\n\n"
     if rc != 0 or wire != expected_wire:
         raise AssertionError(f"spec wire format mismatch: got {wire!r}, expected {expected_wire!r}, stderr={stderr!r}")
 
-    # Valid round-trip cases (fixed + randomized)
     valid_events = [
         spec_ev,
         Event(data=b"", event=b"message", id=None, retry=None),
@@ -416,15 +554,14 @@ def test_formatting_and_roundtrips(binary: str, rng: random.Random) -> int:
             raise AssertionError(
                 f"format mismatch on case {idx} ({ev!r}): rc={rc} got={wire!r} ref={ref_wire!r} stderr={stderr!r}"
             )
-        # Round-trip whole buffer and 1-byte-at-a-time
         for chunk_sz in (None, 1):
             parsed, summary = run_cli_parse(binary, wire, chunk_size=chunk_sz)
             if parsed != [ev]:
                 raise AssertionError(
                     f"round-trip failed (chunk_size={chunk_sz}) for {ev!r}: wire={wire!r} parsed={parsed!r}"
                 )
-            if summary.pending_line != 0 or summary.pending_data != 0:
-                raise AssertionError(f"buffers not drained after round-trip: {summary!r}")
+            if summary.error is not None or summary.pending_line != 0 or summary.pending_data != 0:
+                raise AssertionError(f"buffers not clean after round-trip: {summary!r}")
 
     return len(invalid_cases) + len(valid_events)
 
@@ -455,10 +592,13 @@ def main() -> int:
         data = generate_random_stream(rng)
         check_stream(binary, f"fuzz_{i}", data, rng)
 
+    sec_count = test_security_limits(binary, rng)
+    hdr_count = test_http_header_safe(binary)
     fmt_count = test_formatting_and_roundtrips(binary, rng)
     print(
-        f"PASS: demo + {len(vectors)} fixed streams + {fuzz_count} fuzzed streams "
-        f"(each checked whole, 1-byte, and random-framed) + {fmt_count} format/round-trip cases"
+        f"PASS: demo + {len(vectors)} fixed streams + {fuzz_count} fuzzed streams + "
+        f"{sec_count} security-limit streams (each whole, 1-byte, random-framed) + "
+        f"{hdr_count} header-safety checks + {fmt_count} format/round-trip cases"
     )
     return 0
 

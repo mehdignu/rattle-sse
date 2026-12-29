@@ -3,10 +3,11 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sse.crate.given use
     append_encoded_data-given, append_u64_decimal-given, bytes_eq-given, contains_byte-given,
-    find_byte-given, impl-Parser-feed-given, parse_retry-given
+    find_byte-given, impl-Parser-feed-given, is_http_header_safe-given, parse_retry-given
 from Rattle.sse.specs use
     bytes_eq as spec_bytes_eq, contains_byte as spec_contains_byte, digits_rev_fuel, encode_data,
-    feed_bytes, find_byte as spec_find_byte, find_byte_from, parse_retry as spec_parse_retry,
+    feed_bytes, find_byte as spec_find_byte, find_byte_from,
+    is_http_header_safe as spec_is_http_header_safe, parse_retry as spec_parse_retry,
     parse_retry_acc
 from RattleGenerated.Prelude use
     drop, length, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
@@ -17,6 +18,12 @@ impl-Parser-feed = record {
   loop-byte = λ now.
     let more = feed_bytes now.self.old now.byte-iterator in
     (more.0 , now.events ++ more.1) ≡ feed_bytes now.args.self.old now.args.chunk.now;
+}
+
+abbrev pub is_http_header_safe {𝓁} : is_http_header_safe-given {𝓁, _}
+is_http_header_safe = record {
+  loop-byte = λ now.
+    spec_is_http_header_safe now.byte-iterator ≡ spec_is_http_header_safe now.bytes.now;
 }
 
 abbrev pub parse_retry {𝓁} : parse_retry-given {𝓁, _}

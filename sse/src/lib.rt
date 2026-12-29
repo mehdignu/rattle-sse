@@ -3,6 +3,10 @@
 //! `specs/Lib.antt` gives the mathematical specification for every public type and function.
 //! Every function in this crate is `#![total]`: it terminates, never panics, never accesses
 //! memory out of bounds, and contains no `unsafe` code.
+//!
+//! All internal parser buffers are bounded by `Limits` (with safe defaults). Exceeding any
+//! limit transitions the parser into a fail-closed poisoned state (`error() == Some(_)`)
+//! that immediately drops all buffered data and refuses further input until `reset()`.
 
 #![targets("x86_64-linux")]
 #![total]
@@ -10,12 +14,14 @@
 use std::mem::replace;
 
 const BYTE_NUL: u8 = 0x00;
+const BYTE_TAB: u8 = 0x09;
 const BYTE_LF: u8 = 0x0A;
 const BYTE_CR: u8 = 0x0D;
 const BYTE_SPACE: u8 = 0x20;
 const BYTE_ZERO: u8 = 0x30;
 const BYTE_NINE: u8 = 0x39;
 const BYTE_COLON: u8 = 0x3A;
+const BYTE_TILDE: u8 = 0x7E;
 const BOM_0: u8 = 0xEF;
 const BOM_1: u8 = 0xBB;
 const BOM_2: u8 = 0xBF;
@@ -34,6 +40,64 @@ const LF_PREFIX_DATA: [u8; 7] = [BYTE_LF, b'd', b'a', b't', b'a', b':', b' '];
 
 const U64_MAX_DIV_10: u64 = 1_844_674_407_370_955_161;
 const U64_MAX_MOD_10: u64 = 5;
+
+/// Default maximum incomplete line length: 64 KiB.
+pub const DEFAULT_MAX_LINE_BYTES: usize = 65_536;
+/// Default maximum accumulated `data:` payload per event: 1 MiB.
+pub const DEFAULT_MAX_DATA_BYTES: usize = 1_048_576;
+/// Default maximum `event:` type length: 4 KiB.
+pub const DEFAULT_MAX_EVENT_TYPE_BYTES: usize = 4_096;
+/// Default maximum persistent `id:` length: 4 KiB (prevents event-ID memory amplification).
+pub const DEFAULT_MAX_ID_BYTES: usize = 4_096;
+
+/// Resource limits enforced by `Parser` to defend against unbounded memory growth and amplification.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Maximum bytes buffered in a single incomplete line.
+    pub max_line_bytes: usize,
+    /// Maximum bytes buffered in a single event's accumulated `data:` payload.
+    pub max_data_bytes: usize,
+    /// Maximum bytes accepted in an `event:` type field.
+    pub max_event_type_bytes: usize,
+    /// Maximum bytes accepted in an `id:` field (cloned onto subsequent events).
+    pub max_id_bytes: usize,
+}
+
+impl Limits {
+    /// Returns safe default resource limits (64 KiB line, 1 MiB data, 4 KiB event type, 4 KiB ID).
+    pub fn default_limits() -> Limits
+        ensures { result ≡ specs.default_limits }
+    {
+        Limits {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_data_bytes: DEFAULT_MAX_DATA_BYTES,
+            max_event_type_bytes: DEFAULT_MAX_EVENT_TYPE_BYTES,
+            max_id_bytes: DEFAULT_MAX_ID_BYTES,
+        }
+    }
+}
+
+/// Fail-closed parser error triggered when input violates configured `Limits`.
+#[derive(Clone, Copy)]
+pub enum ParseError {
+    /// A line exceeded `Limits::max_line_bytes` before a line terminator arrived.
+    LineTooLong,
+    /// Accumulated `data:` payload exceeded `Limits::max_data_bytes`.
+    DataTooLong,
+    /// An `event:` field value exceeded `Limits::max_event_type_bytes`.
+    EventTypeTooLong,
+    /// An `id:` field value exceeded `Limits::max_id_bytes`.
+    IdTooLong,
+}
+
+/// Result returned by `Parser::feed`, containing any events completed prior to an error.
+#[derive(Drop)]
+pub struct FeedOutput {
+    /// Events completed while processing the fed chunk (in wire order).
+    pub events: Vec<Event>,
+    /// Set if the parser hit a resource limit during this or an earlier `feed()` call.
+    pub error: Option<ParseError>,
+}
 
 /// A single parsed or serializable Server-Sent Event.
 #[derive(Drop)]
@@ -70,18 +134,22 @@ pub enum BomState {
     Done,
 }
 
-/// Transport-agnostic streaming Server-Sent Events parser.
+/// Transport-agnostic, resource-bounded streaming Server-Sent Events parser.
+///
+/// All internal fields are private to preserve safety and sanitization invariants.
 #[derive(Drop)]
 pub struct Parser {
-    pub bom: BomState,
-    pub saw_cr: bool,
-    pub line: Vec<u8>,
-    pub data: Vec<u8>,
-    pub has_data: bool,
-    pub event_type: Vec<u8>,
-    pub last_event_id: Option<Vec<u8>>,
-    pub pending_retry: Option<u64>,
-    pub last_retry: Option<u64>,
+    limits: Limits,
+    error: Option<ParseError>,
+    bom: BomState,
+    saw_cr: bool,
+    line: Vec<u8>,
+    data: Vec<u8>,
+    has_data: bool,
+    event_type: Vec<u8>,
+    last_event_id: Option<Vec<u8>>,
+    pending_retry: Option<u64>,
+    last_retry: Option<u64>,
 }
 
 /// Returns the default SSE event type (`b"message"`).
@@ -112,19 +180,35 @@ impl Event {
     }
 }
 
-/// Creates a new SSE streaming parser.
+/// Creates a new SSE streaming parser with safe default `Limits`.
 pub fn new_parser() -> Parser
     ensures { result ≡ specs.new_parser }
 {
     Parser::new()
 }
 
+/// Creates a new SSE streaming parser with caller-specified `Limits`.
+pub fn new_parser_with_limits(limits: Limits) -> Parser
+    ensures { result ≡ specs.new_parser_with_limits limits }
+{
+    Parser::with_limits(limits)
+}
+
 impl Parser {
-    /// Creates a new parser positioned at the start of an SSE byte stream.
+    /// Creates a new parser positioned at the start of an SSE stream with default `Limits`.
     pub fn new() -> Parser
         ensures { result ≡ specs.new_parser }
     {
+        Parser::with_limits(Limits::default_limits())
+    }
+
+    /// Creates a new parser positioned at the start of an SSE stream with explicit `Limits`.
+    pub fn with_limits(limits: Limits) -> Parser
+        ensures { result ≡ specs.new_parser_with_limits limits }
+    {
         Parser {
+            limits,
+            error: None,
             bom: BomState::Start,
             saw_cr: false,
             line: Vec::new(),
@@ -137,11 +221,36 @@ impl Parser {
         }
     }
 
-    /// Resets all internal buffers and state back to `Parser::new()`.
+    /// Resets all internal buffers, stream state, and error status while preserving `Limits`.
     pub fn reset(&mut self)
-        ensures { self.new ≡ specs.new_parser }
+        ensures { self.new ≡ specs.new_parser_with_limits self.old.limits }
     {
-        *self = Parser::new();
+        let limits = self.limits;
+        *self = Parser::with_limits(limits);
+    }
+
+    /// Returns the configured resource limits.
+    pub fn limits(&self) -> Limits
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+
+    /// Returns the fail-closed error if the parser has been poisoned by a limit violation.
+    pub fn error(&self) -> Option<ParseError>
+        ensures { result ≡ self.now.error }
+    {
+        self.error
+    }
+
+    /// Returns `true` if the parser is in a fail-closed error state and requires `reset()`.
+    pub fn is_poisoned(&self) -> bool
+        ensures { result ≡ specs.is_some_error self.now.error }
+    {
+        match self.error {
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// Returns a copy of the last seen valid event ID, if any.
@@ -172,18 +281,32 @@ impl Parser {
         self.data.len()
     }
 
-    /// Feeds an arbitrary byte chunk into the parser and returns all completed events.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<Event>
+    /// Feeds an arbitrary byte chunk into the parser and returns completed events and error status.
+    ///
+    /// Stops immediately upon hitting any resource limit; valid events completed before the
+    /// offending byte are still returned alongside `error = Some(...)`.
+    pub fn feed(&mut self, chunk: &[u8]) -> FeedOutput
         ensures state { self.new ≡ (specs.feed_bytes self.old chunk.now).0 }
-        ensures events { result ≡ (specs.feed_bytes self.old chunk.now).1 }
+        ensures output {
+            result ≡ record {
+                events = (specs.feed_bytes self.old chunk.now).1;
+                error = (specs.feed_bytes self.old chunk.now).0.error;
+            }
+        }
     {
         let mut events = Vec::new();
         for &byte in chunk {
+            if self.is_poisoned() {
+                break;
+            }
             if let Some(ev) = self.step_byte(byte) {
                 events.push(ev);
             }
         }
-        events
+        FeedOutput {
+            events,
+            error: self.error,
+        }
     }
 
     /// Feeds a single byte into the parser, advancing its state machine.
@@ -191,6 +314,9 @@ impl Parser {
         ensures state { self.new ≡ (specs.step_byte self.old byte).0 }
         ensures event { result ≡ (specs.step_byte self.old byte).1 }
     {
+        if self.is_poisoned() {
+            return None;
+        }
         match self.bom {
             BomState::Start => {
                 if byte == BOM_0 {
@@ -207,7 +333,9 @@ impl Parser {
                     None
                 } else {
                     self.bom = BomState::Done;
-                    self.line.push(BOM_0);
+                    if !self.push_line_byte(BOM_0) {
+                        return None;
+                    }
                     self.step_byte_done(byte)
                 }
             }
@@ -216,12 +344,43 @@ impl Parser {
                 if byte == BOM_2 {
                     None
                 } else {
-                    self.line.push(BOM_0);
-                    self.line.push(BOM_1);
+                    if !self.push_line_byte(BOM_0) {
+                        return None;
+                    }
+                    if !self.push_line_byte(BOM_1) {
+                        return None;
+                    }
                     self.step_byte_done(byte)
                 }
             }
             BomState::Done => self.step_byte_done(byte),
+        }
+    }
+
+    fn poison(&mut self, err: ParseError)
+        ensures { self.new ≡ specs.poison self.old err }
+    {
+        self.error = Some(err);
+        self.bom = BomState::Done;
+        self.saw_cr = false;
+        self.line = Vec::new();
+        self.data = Vec::new();
+        self.has_data = false;
+        self.event_type = Vec::new();
+        self.last_event_id = None;
+        self.pending_retry = None;
+    }
+
+    fn push_line_byte(&mut self, byte: u8) -> bool
+        ensures state { self.new ≡ (specs.push_line_byte self.old byte).0 }
+        ensures ok { result ≡ (specs.push_line_byte self.old byte).1 }
+    {
+        if self.line.len() >= self.limits.max_line_bytes {
+            self.poison(ParseError::LineTooLong);
+            false
+        } else {
+            self.line.push(byte);
+            true
         }
     }
 
@@ -243,7 +402,7 @@ impl Parser {
             self.process_line(completed.as_slice())
         } else {
             self.saw_cr = false;
-            self.line.push(byte);
+            let _ = self.push_line_byte(byte);
             None
         }
     }
@@ -297,15 +456,27 @@ impl Parser {
         ensures { self.new ≡ specs.apply_field self.old field.now val.now }
     {
         if bytes_eq(field, &FIELD_DATA) {
-            if self.has_data {
-                self.data.push(BYTE_LF);
+            let extra: usize = if self.has_data { 1 } else { 0 };
+            let max_d = self.limits.max_data_bytes;
+            if extra > max_d || self.data.len() > max_d - extra || val.len() > max_d - extra - self.data.len() {
+                self.poison(ParseError::DataTooLong);
+            } else {
+                if self.has_data {
+                    self.data.push(BYTE_LF);
+                }
+                self.data.extend_from_bytes(val);
+                self.has_data = true;
             }
-            self.data.extend_from_bytes(val);
-            self.has_data = true;
         } else if bytes_eq(field, &FIELD_EVENT) {
-            self.event_type = clone_bytes(val);
+            if val.len() > self.limits.max_event_type_bytes {
+                self.poison(ParseError::EventTypeTooLong);
+            } else {
+                self.event_type = clone_bytes(val);
+            }
         } else if bytes_eq(field, &FIELD_ID) {
-            if !contains_byte(val, BYTE_NUL) {
+            if val.len() > self.limits.max_id_bytes {
+                self.poison(ParseError::IdTooLong);
+            } else if !contains_byte(val, BYTE_NUL) {
                 self.last_event_id = Some(clone_bytes(val));
             }
         } else if bytes_eq(field, &FIELD_RETRY) {
@@ -315,6 +486,21 @@ impl Parser {
             }
         }
     }
+}
+
+/// Returns `true` iff `bytes` contains only RFC 9110 HTTP header field-value safe ASCII bytes
+/// (HTAB `0x09` or `0x20..=0x7E`), rejecting CR, LF, NUL, other CTLs, and non-ASCII bytes.
+///
+/// Recommended before forwarding `Parser::last_event_id()` into an outbound HTTP `Last-Event-ID` header.
+pub fn is_http_header_safe(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.is_http_header_safe bytes.now }
+{
+    for &byte in bytes {
+        if byte != BYTE_TAB && (byte < BYTE_SPACE || byte > BYTE_TILDE) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Parses an ASCII decimal `retry:` value without panicking or overflowing `u64`.

@@ -4,8 +4,9 @@
 
 from Prim.Native.Nat use suc, zero
 from Rattle.sse.types use
-    BomState, Done, EmptyEventType, Event, FormatError, InvalidData, InvalidEventType, InvalidId,
-    Parser, SeenEf, SeenEfBb, Start
+    BomState, DataTooLong, Done, EmptyEventType, Event, EventTypeTooLong, FormatError, IdTooLong,
+    InvalidData, InvalidEventType, InvalidId, Limits, LineTooLong, ParseError, Parser, SeenEf,
+    SeenEfBb, Start
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb,
     not, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌∷◌, ◌||◌
@@ -15,6 +16,9 @@ from std.List use reverse
 -- Byte constants (ASCII + UTF-8 BOM).
 abbrev pub byte_nul : ℕ
 byte_nul = 0
+
+abbrev pub byte_tab : ℕ
+byte_tab = 9
 
 abbrev pub byte_lf : ℕ
 byte_lf = 10
@@ -34,6 +38,9 @@ byte_nine = 57
 abbrev pub byte_colon : ℕ
 byte_colon = 58
 
+abbrev pub byte_tilde : ℕ
+byte_tilde = 126
+
 abbrev pub bom_0 : ℕ
 bom_0 = 239
 
@@ -42,6 +49,15 @@ bom_1 = 187
 
 abbrev pub bom_2 : ℕ
 bom_2 = 191
+
+-- Default resource limits.
+abbrev pub default_limits : Limits
+default_limits = record {
+    max_line_bytes = 65536;
+    max_data_bytes = 1048576;
+    max_event_type_bytes = 4096;
+    max_id_bytes = 4096;
+}
 
 -- Canonical field names and prefixes.
 abbrev pub field_data : List ℕ
@@ -98,6 +114,17 @@ find_byte_from i (b ∷ rest) needle =
 abbrev pub find_byte : List ℕ → ℕ → Option ℕ
 find_byte xs needle = find_byte_from 0 xs needle
 
+abbrev pub is_http_header_safe : List ℕ → Bool
+is_http_header_safe [] = true
+is_http_header_safe (b ∷ rest) =
+    cond (not (eqb b byte_tab) && (ltb b byte_space || ltb byte_tilde b))
+      false
+      (is_http_header_safe rest)
+
+abbrev pub is_some_error : Option ParseError → Bool
+is_some_error None = false
+is_some_error (Some _) = true
+
 -- Decimal retry parsing (ASCII digits only, no overflow past u64::MAX).
 abbrev pub parse_retry_acc : ℕ → List ℕ → Option ℕ
 parse_retry_acc acc [] = Some acc
@@ -123,8 +150,10 @@ abbrev pub format_u64 : ℕ → List ℕ
 format_u64 n = cond (eqb n 0) [ byte_zero ] (reverse (digits_rev_fuel 20 n))
 
 -- Initial parser state.
-abbrev pub new_parser : Parser
-new_parser = record {
+abbrev pub new_parser_with_limits : Limits → Parser
+new_parser_with_limits lim = record {
+    limits = lim;
+    error = None;
     bom = Start;
     saw_cr = false;
     line = [];
@@ -136,18 +165,50 @@ new_parser = record {
     last_retry = None;
 }
 
--- Field application on a parsed (field, value) pair.
+abbrev pub new_parser : Parser
+new_parser = new_parser_with_limits default_limits
+
+-- Fail-closed poisoning: sets error and immediately drops all heap buffers.
+abbrev pub poison : Parser → ParseError → Parser
+poison s err = record s {
+    error = Some err;
+    bom = Done;
+    saw_cr = false;
+    line = [];
+    «data» = [];
+    has_data = false;
+    event_type = [];
+    last_event_id = None;
+    pending_retry = None;
+}
+
+-- Bounded single-byte append to `line`.
+abbrev pub push_line_byte : Parser → ℕ → Parser × Bool
+push_line_byte s b =
+    cond (leb s.limits.max_line_bytes (length s.line))
+      (poison s LineTooLong , false)
+      (record s { line = s.line ++ [ b ] } , true)
+
+-- Field application on a parsed (field, value) pair with resource limits.
 abbrev pub apply_field : Parser → List ℕ → List ℕ → Parser
 apply_field s field val =
     cond (bytes_eq field field_data)
-      (record s {
-          «data» = cond s.has_data (s.«data» ++ [ byte_lf ] ++ val) (s.«data» ++ val);
-          has_data = true;
-      })
+      (let extra = cond s.has_data 1 0 in
+       let max_d = s.limits.max_data_bytes in
+       cond (ltb max_d extra || ltb (max_d - extra) (length s.«data») || ltb (max_d - extra - length s.«data») (length val))
+         (poison s DataTooLong)
+         (record s {
+             «data» = cond s.has_data (s.«data» ++ [ byte_lf ] ++ val) (s.«data» ++ val);
+             has_data = true;
+         }))
       (cond (bytes_eq field field_event)
-        (record s { event_type = val })
+        (cond (ltb s.limits.max_event_type_bytes (length val))
+          (poison s EventTypeTooLong)
+          (record s { event_type = val }))
         (cond (bytes_eq field field_id)
-          (cond (contains_byte val byte_nul) s (record s { last_event_id = Some val }))
+          (cond (ltb s.limits.max_id_bytes (length val))
+            (poison s IdTooLong)
+            (cond (contains_byte val byte_nul) s (record s { last_event_id = Some val })))
           (cond (bytes_eq field field_retry)
             (elim (parse_retry val) [
                 None ↦ s
@@ -194,27 +255,34 @@ step_byte_done s b =
         (process_line (record s { line = [] }) s.line))
       (cond (eqb b byte_cr)
         (process_line (record s { saw_cr = true; line = [] }) s.line)
-        (record s { saw_cr = false; line = s.line ++ [ b ] } , None))
+        (let next = push_line_byte (record s { saw_cr = false }) b in (next.0 , None)))
 
--- Full single-byte transition including leading UTF-8 BOM stripping.
+-- Full single-byte transition including fail-closed error check and leading UTF-8 BOM stripping.
 abbrev pub step_byte : Parser → ℕ → Parser × Option Event
 step_byte s b =
-    elim s.bom [
-        Start ↦
-          cond (eqb b bom_0)
-            (record s { bom = SeenEf } , None)
-            (step_byte_done (record s { bom = Done }) b)
-      | SeenEf ↦
-          cond (eqb b bom_1)
-            (record s { bom = SeenEfBb } , None)
-            (step_byte_done (record s { bom = Done; line = s.line ++ [ bom_0 ] }) b)
-      | SeenEfBb ↦
-          cond (eqb b bom_2)
-            (record s { bom = Done } , None)
-            (step_byte_done (record s { bom = Done; line = s.line ++ [ bom_0 ] ++ [ bom_1 ] }) b)
-      | Done ↦
-          step_byte_done s b
-    ]
+    cond (is_some_error s.error)
+      (s , None)
+      (elim s.bom [
+          Start ↦
+            cond (eqb b bom_0)
+              (record s { bom = SeenEf } , None)
+              (step_byte_done (record s { bom = Done }) b)
+        | SeenEf ↦
+            cond (eqb b bom_1)
+              (record s { bom = SeenEfBb } , None)
+              (let p0 = push_line_byte (record s { bom = Done }) bom_0 in
+               cond p0.1 (step_byte_done p0.0 b) (p0.0 , None))
+        | SeenEfBb ↦
+            cond (eqb b bom_2)
+              (record s { bom = Done } , None)
+              (let p0 = push_line_byte (record s { bom = Done }) bom_0 in
+               cond p0.1
+                 (let p1 = push_line_byte p0.0 bom_1 in
+                  cond p1.1 (step_byte_done p1.0 b) (p1.0 , None))
+                 (p0.0 , None))
+        | Done ↦
+            step_byte_done s b
+      ])
 
 -- Streaming chunk transition: fold `step_byte` over a byte list.
 abbrev pub feed_bytes : Parser → List ℕ → Parser × List Event

@@ -1,15 +1,23 @@
 //! Command-line demo and streaming harness for `rattle-sse`.
 //!
 //! Usage:
-//!   sse_cli demo                  # Run a self-contained chunked SSE parse + format demo
-//!   sse_cli parse [CHUNK_SIZE]    # Parse stdin in fixed-size byte chunks (default: 4096)
-//!   sse_cli parse-framed          # Parse framed chunks from stdin: [u32 BE len][bytes]...
-//!   sse_cli format                # Format a single hex-encoded event from stdin to SSE wire bytes
+//!   sse_cli demo                                              # Self-contained parse + format + limit demo
+//!   sse_cli parse [CHUNK_SIZE]                                # Stream stdin in fixed-size chunks (default Limits)
+//!   sse_cli parse-limits LINE DATA EVENT ID CHUNK_SIZE        # Stream stdin with custom Limits
+//!   sse_cli parse-framed [LINE DATA EVENT ID]                 # Stream [u32 BE len][chunk]... frames
+//!   sse_cli format                                            # Format a single hex-encoded event from stdin
+//!   sse_cli header-safe                                       # Check whether stdin bytes are RFC 9110 header-safe
 
 #![targets("x86_64-linux")]
 
-use sse::{Event, FormatError, Parser, format_event, new_parser};
+use sse::{
+    Event, FeedOutput, FormatError, Limits, ParseError, Parser, format_event, is_http_header_safe,
+    new_parser, new_parser_with_limits,
+};
 use std::io::{self, Read, Write};
+
+const MAX_FRAME_BYTES: usize = 16_777_216; // 16 MiB cap for framed test harness
+const MAX_FORMAT_STDIN_BYTES: usize = 4_194_304; // 4 MiB cap for format/header-safe stdin
 
 #[unconfined]
 fn main() -> u8 {
@@ -31,13 +39,81 @@ fn main() -> u8 {
             },
             None => 4096,
         };
-        run_parse_fixed(chunk_size)
+        run_parse_streaming(Limits::default_limits(), chunk_size)
+    } else if cmd == "parse-limits" {
+        let Some(s_line) = args.next() else {
+            eprintln!("usage: sse_cli parse-limits LINE DATA EVENT ID CHUNK_SIZE");
+            return 2;
+        };
+        let Some(s_data) = args.next() else {
+            eprintln!("usage: sse_cli parse-limits LINE DATA EVENT ID CHUNK_SIZE");
+            return 2;
+        };
+        let Some(s_ev) = args.next() else {
+            eprintln!("usage: sse_cli parse-limits LINE DATA EVENT ID CHUNK_SIZE");
+            return 2;
+        };
+        let Some(s_id) = args.next() else {
+            eprintln!("usage: sse_cli parse-limits LINE DATA EVENT ID CHUNK_SIZE");
+            return 2;
+        };
+        let Some(s_chunk) = args.next() else {
+            eprintln!("usage: sse_cli parse-limits LINE DATA EVENT ID CHUNK_SIZE");
+            return 2;
+        };
+        let (Some(max_line_bytes), Some(max_data_bytes), Some(max_event_type_bytes), Some(max_id_bytes), Some(chunk_size)) = (
+            parse_usize(s_line.as_bytes()),
+            parse_usize(s_data.as_bytes()),
+            parse_usize(s_ev.as_bytes()),
+            parse_usize(s_id.as_bytes()),
+            parse_usize(s_chunk.as_bytes()),
+        ) else {
+            eprintln!("invalid numeric limit");
+            return 2;
+        };
+        if chunk_size == 0 {
+            eprintln!("chunk size must be > 0");
+            return 2;
+        }
+        let limits = Limits {
+            max_line_bytes,
+            max_data_bytes,
+            max_event_type_bytes,
+            max_id_bytes,
+        };
+        run_parse_streaming(limits, chunk_size)
     } else if cmd == "parse-framed" {
-        run_parse_framed()
+        let limits = match (args.next(), args.next(), args.next(), args.next()) {
+            (None, None, None, None) => Limits::default_limits(),
+            (Some(s_line), Some(s_data), Some(s_ev), Some(s_id)) => {
+                let (Some(max_line_bytes), Some(max_data_bytes), Some(max_event_type_bytes), Some(max_id_bytes)) = (
+                    parse_usize(s_line.as_bytes()),
+                    parse_usize(s_data.as_bytes()),
+                    parse_usize(s_ev.as_bytes()),
+                    parse_usize(s_id.as_bytes()),
+                ) else {
+                    eprintln!("invalid numeric limit");
+                    return 2;
+                };
+                Limits {
+                    max_line_bytes,
+                    max_data_bytes,
+                    max_event_type_bytes,
+                    max_id_bytes,
+                }
+            }
+            _ => {
+                eprintln!("usage: sse_cli parse-framed [LINE DATA EVENT ID]");
+                return 2;
+            }
+        };
+        run_parse_framed(limits)
     } else if cmd == "format" {
         run_format()
+    } else if cmd == "header-safe" {
+        run_header_safe()
     } else {
-        eprintln!("usage: sse_cli [demo | parse [CHUNK_SIZE] | parse-framed | format]");
+        eprintln!("usage: sse_cli [demo | parse [CHUNK_SIZE] | parse-limits ... | parse-framed [...] | format | header-safe]");
         2
     }
 }
@@ -58,9 +134,13 @@ fn run_demo() -> u8 {
     let mut parser = new_parser();
     println!("=== rattle-sse streaming demo ===");
     for chunk in chunks {
-        let events = parser.feed(chunk);
-        for ev in &events {
+        let out = parser.feed(chunk);
+        for ev in &out.events {
             print_event_human(ev);
+        }
+        if out.error.is_some() {
+            eprintln!("unexpected parse error in demo");
+            return 1;
         }
     }
 
@@ -76,7 +156,10 @@ fn run_demo() -> u8 {
             let _ = io::stdout().write_all(wire.as_slice());
             parser.reset();
             let parsed = parser.feed(wire.as_slice());
-            println!("round-trip events parsed: {}", parsed.len());
+            println!("round-trip events parsed: {}", parsed.events.len());
+            if parsed.error.is_some() {
+                return 1;
+            }
             0
         }
         Err(_) => {
@@ -87,56 +170,115 @@ fn run_demo() -> u8 {
 }
 
 #[unconfined]
-fn run_parse_fixed(chunk_size: usize) -> u8 {
-    let mut input = Vec::new();
-    if io::stdin().read_to_end(&mut input).is_err() {
-        eprintln!("failed to read stdin");
-        return 2;
-    }
-    let mut parser = new_parser();
-    let mut pos: usize = 0;
-    while pos < input.len() {
-        let rem = input.len() - pos;
-        let step = if rem < chunk_size { rem } else { chunk_size };
-        let events = parser.feed(&input.as_slice()[pos..pos + step]);
-        for ev in &events {
-            print_event_hex(ev);
+fn run_parse_streaming(limits: Limits, chunk_size: usize) -> u8 {
+    let mut stdin = io::stdin();
+    let mut parser = new_parser_with_limits(limits);
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("failed to read stdin");
+                return 2;
+            }
+        };
+        let mut pos: usize = 0;
+        while pos < n {
+            let rem = n - pos;
+            let step = if rem < chunk_size { rem } else { chunk_size };
+            let out: FeedOutput = parser.feed(&buf[pos..pos + step]);
+            for ev in &out.events {
+                print_event_hex(ev);
+            }
+            pos += step;
         }
-        pos += step;
     }
     print_parser_state(&parser);
     0
 }
 
 #[unconfined]
-fn run_parse_framed() -> u8 {
-    let mut input = Vec::new();
-    if io::stdin().read_to_end(&mut input).is_err() {
-        eprintln!("failed to read stdin");
-        return 2;
+fn read_exact_bytes(stdin: &mut io::Stdin, dest: &mut [u8]) -> Result<bool, ()> {
+    let mut filled: usize = 0;
+    while filled < dest.len() {
+        match stdin.read(&mut dest[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                } else {
+                    return Err(());
+                }
+            }
+            Ok(n) => {
+                filled += n;
+            }
+            Err(_) => return Err(()),
+        }
     }
-    let bytes = input.as_slice();
-    let mut parser = new_parser();
-    let mut pos: usize = 0;
-    while pos < bytes.len() {
-        if bytes.len() - pos < 4 {
-            eprintln!("truncated frame length");
+    Ok(true)
+}
+
+#[unconfined]
+fn run_parse_framed(limits: Limits) -> u8 {
+    let mut stdin = io::stdin();
+    let mut parser = new_parser_with_limits(limits);
+    let mut header = [0u8; 4];
+    loop {
+        match read_exact_bytes(&mut stdin, &mut header) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(_) => {
+                eprintln!("truncated frame length");
+                return 2;
+            }
+        }
+        let len = u32::from_be_bytes(header) as usize;
+        if len > MAX_FRAME_BYTES {
+            eprintln!("frame exceeds maximum allowed size");
             return 2;
         }
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
-        pos += 4;
-        if bytes.len() - pos < len {
-            eprintln!("truncated frame body");
-            return 2;
+        let mut frame = Vec::new();
+        let mut remaining = len;
+        let mut scratch = [0u8; 4096];
+        while remaining > 0 {
+            let want = if remaining < 4096 { remaining } else { 4096 };
+            match read_exact_bytes(&mut stdin, &mut scratch[..want]) {
+                Ok(true) => {
+                    frame.extend_from_bytes(&scratch[..want]);
+                    remaining -= want;
+                }
+                _ => {
+                    eprintln!("truncated frame body");
+                    return 2;
+                }
+            }
         }
-        let events = parser.feed(&bytes[pos..pos + len]);
-        for ev in &events {
+        let out = parser.feed(frame.as_slice());
+        for ev in &out.events {
             print_event_hex(ev);
         }
-        pos += len;
     }
     print_parser_state(&parser);
     0
+}
+
+#[unconfined]
+fn read_bounded_stdin(max_bytes: usize) -> Option<Vec<u8>> {
+    let mut stdin = io::stdin();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match stdin.read(&mut buf) {
+            Ok(0) => return Some(out),
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        if out.len() > max_bytes || n > max_bytes - out.len() {
+            return None;
+        }
+        out.extend_from_bytes(&buf[..n]);
+    }
 }
 
 /// Reads 4 lines from stdin:
@@ -146,12 +288,11 @@ fn run_parse_framed() -> u8 {
 ///   line 4: data payload as lowercase hex
 #[unconfined]
 fn run_format() -> u8 {
-    let mut input = Vec::new();
-    if io::stdin().read_to_end(&mut input).is_err() {
-        eprintln!("failed to read stdin");
+    let Some(input) = read_bounded_stdin(MAX_FORMAT_STDIN_BYTES) else {
+        eprintln!("failed to read stdin or input too large");
         return 2;
-    }
-    let lines = split_lines(input.as_slice());
+    };
+    let lines = split_up_to_4_lines(input.as_slice());
     if lines.len() < 4 {
         eprintln!("expected 4 lines on stdin");
         return 2;
@@ -197,6 +338,21 @@ fn run_format() -> u8 {
             eprintln!("error: {msg}");
             1
         }
+    }
+}
+
+#[unconfined]
+fn run_header_safe() -> u8 {
+    let Some(input) = read_bounded_stdin(MAX_FORMAT_STDIN_BYTES) else {
+        eprintln!("failed to read stdin or input too large");
+        return 2;
+    };
+    if is_http_header_safe(input.as_slice()) {
+        println!("safe");
+        0
+    } else {
+        println!("rejected");
+        1
     }
 }
 
@@ -260,7 +416,15 @@ fn print_event_hex(ev: &Event) {
 
 #[unconfined]
 fn print_parser_state(parser: &Parser) {
-    print!("STATE last_id=");
+    print!("STATE error=");
+    match parser.error() {
+        None => print!("none"),
+        Some(ParseError::LineTooLong) => print!("line_too_long"),
+        Some(ParseError::DataTooLong) => print!("data_too_long"),
+        Some(ParseError::EventTypeTooLong) => print!("event_type_too_long"),
+        Some(ParseError::IdTooLong) => print!("id_too_long"),
+    }
+    print!(" last_id=");
     match parser.last_event_id() {
         Some(id) => {
             print!("some:");
@@ -300,18 +464,23 @@ fn parse_usize(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-fn split_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+fn split_up_to_4_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
     for &b in bytes {
         if b == b'\n' {
             out.push(cur);
             cur = Vec::new();
+            if out.len() >= 4 {
+                return out;
+            }
         } else if b != b'\r' {
             cur.push(b);
         }
     }
-    out.push(cur);
+    if out.len() < 4 {
+        out.push(cur);
+    }
     out
 }
 
