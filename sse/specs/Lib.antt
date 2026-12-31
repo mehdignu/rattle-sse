@@ -50,10 +50,10 @@ bom_1 = 187
 abbrev pub bom_2 : ℕ
 bom_2 = 191
 
--- Default resource limits.
+-- Default resource limits (1 MiB + 64 B line headroom, 1 MiB data, 4 KiB event type, 4 KiB ID).
 abbrev pub default_limits : Limits
 default_limits = record {
-    max_line_bytes = 65536;
+    max_line_bytes = 1048640;
     max_data_bytes = 1048576;
     max_event_type_bytes = 4096;
     max_id_bytes = 4096;
@@ -160,6 +160,7 @@ new_parser_with_limits lim = record {
     «data» = [];
     has_data = false;
     event_type = [];
+    last_event_id_buf = None;
     last_event_id = None;
     pending_retry = None;
     last_retry = None;
@@ -168,7 +169,8 @@ new_parser_with_limits lim = record {
 abbrev pub new_parser : Parser
 new_parser = new_parser_with_limits default_limits
 
--- Fail-closed poisoning: sets error and immediately drops all heap buffers.
+-- Fail-closed poisoning: sets error and drops all uncommitted buffers while preserving
+-- the already-committed, bounded `last_event_id` for caller reconnection diagnostics.
 abbrev pub poison : Parser → ParseError → Parser
 poison s err = record s {
     error = Some err;
@@ -178,7 +180,7 @@ poison s err = record s {
     «data» = [];
     has_data = false;
     event_type = [];
-    last_event_id = None;
+    last_event_id_buf = None;
     pending_retry = None;
 }
 
@@ -208,7 +210,7 @@ apply_field s field val =
         (cond (bytes_eq field field_id)
           (cond (ltb s.limits.max_id_bytes (length val))
             (poison s IdTooLong)
-            (cond (contains_byte val byte_nul) s (record s { last_event_id = Some val })))
+            (cond (contains_byte val byte_nul) s (record s { last_event_id_buf = Some val })))
           (cond (bytes_eq field field_retry)
             (elim (parse_retry val) [
                 None ↦ s
@@ -223,17 +225,24 @@ strip_leading_space raw =
       (drop 1 raw)
       raw
 
--- Complete line processing: blank line dispatches, leading ':' is a comment, else field.
+-- Complete line processing: blank line commits last_event_id_buf and dispatches if has_data,
+-- leading ':' is a comment, else field.
 abbrev pub process_line : Parser → List ℕ → Parser × Option Event
 process_line s line =
     cond (eqb (length line) 0)
-      (let cleared = record s { «data» = []; has_data = false; event_type = []; pending_retry = None } in
+      (let cleared = record s {
+          «data» = [];
+          has_data = false;
+          event_type = [];
+          last_event_id = s.last_event_id_buf;
+          pending_retry = None;
+      } in
        cond s.has_data
          (cleared ,
           Some (record {
               «data» = s.«data»;
               event = cond (eqb (length s.event_type) 0) default_event_type s.event_type;
-              id = s.last_event_id;
+              id = s.last_event_id_buf;
               retry = s.pending_retry;
           }))
          (cleared , None))

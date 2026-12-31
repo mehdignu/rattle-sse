@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # Mutation testing: injects deliberate correctness and security bugs into `sse/src/lib.rt`
-# and verifies that Rattle's prover rejects EVERY mutation. Restores `sse/src/lib.rt`
-# unconditionally on exit and uses private mktemp files (no predictable /tmp paths).
+# and verifies that Rattle's prover rejects EVERY mutation.
+#
+# Guardrails against false passes:
+#   1. Runs a mandatory pre-flight build of unmodified `//sse` (must succeed).
+#   2. For every mutation, inspects the build log and requires a real Rattle prover
+#      rejection (`Checking the (contracts|proofs|theorem) of //sse:sse failed` with
+#      a prover `error:` diagnostic). Docker, network, Bazel, or syntax failures abort
+#      the suite as errors rather than counting as "caught".
+#   3. Restores `sse/src/lib.rt` unconditionally on exit using private mktemp files.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,6 +22,14 @@ cleanup() {
   rm -f "$BACKUP" "$LOG_FILE"
 }
 trap cleanup EXIT
+
+echo "== Pre-flight baseline: verifying unmodified //sse builds and passes proofs =="
+if ! "$REPO_ROOT/scripts/rattle-docker.sh" build //sse >"$LOG_FILE" 2>&1; then
+  echo "FAIL: unmodified baseline //sse failed to build/prove; aborting mutation suite." >&2
+  tail -n 40 "$LOG_FILE" >&2
+  exit 1
+fi
+echo "OK: baseline //sse proved cleanly."
 
 run_mutation() {
   local name="$1"
@@ -38,9 +53,57 @@ PY
     echo "FAIL: mutation '$name' unexpectedly PASSED proof check!" >&2
     tail -n 30 "$LOG_FILE" >&2
     exit 1
-  else
-    echo "CAUGHT (rejected by prover): $name"
   fi
+
+  python3 - "$name" "$LOG_FILE" <<'PY'
+import re
+import sys
+
+name, log_path = sys.argv[1], sys.argv[2]
+text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+
+infra_patterns = [
+    r"Cannot connect to the Docker daemon",
+    r"permission denied while trying to connect to the docker",
+    r"Unable to find image",
+    r"Error fetching repository",
+    r"no such host",
+]
+for pat in infra_patterns:
+    if re.search(pat, text, re.I):
+        print(
+            f"FAIL: mutation '{name}' aborted due to infrastructure error (NOT a prover rejection): matched {pat!r}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+action_m = re.search(
+    r"Checking the (contracts|proofs|theorem) of //sse:sse failed: \(Exit 1\): "
+    r"rattle failed: error executing (Rattle(?:Contracts|Proofs|Theorem))\b",
+    text,
+)
+diag_m = re.search(
+    r"^error:.*(?:has goals that its tactic doesn't prove|the goal does not follow|"
+    r"finds no proof|found no proof|type mismatch|cannot unify|not proved|unsolved)",
+    text,
+    re.M | re.I,
+)
+if not diag_m:
+    diag_m = re.search(r"^error:\s+.+$", text, re.M)
+
+if not action_m or not diag_m:
+    print(
+        f"FAIL: mutation '{name}' failed without a verified Rattle prover rejection on //sse:sse!",
+        file=sys.stderr,
+    )
+    tail = "\n".join(text.splitlines()[-40:])
+    print(tail, file=sys.stderr)
+    sys.exit(1)
+
+phase = action_m.group(2)
+diag = diag_m.group(0).strip()
+print(f"CAUGHT ({phase}): {name} -> {diag}")
+PY
 }
 
 # 1. Break UTF-8 BOM stripping (wrong third BOM byte)
@@ -87,4 +150,9 @@ run_mutation "bypass_fail_closed_poison" \
             return None;
         }"
 
-echo "PASS: all 8 correctness and security mutations were caught and rejected by the prover."
+# 9. Reintroduce WHATWG reconnect bug (commit id: immediately instead of buffering until blank line)
+run_mutation "commit_id_early_regression" \
+  "self.last_event_id_buf = Some(clone_bytes(val));" \
+  "self.last_event_id = Some(clone_bytes(val));"
+
+echo "PASS: baseline proved and all 9 correctness/security mutations were rejected by Rattle's prover."

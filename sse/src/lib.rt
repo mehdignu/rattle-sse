@@ -41,8 +41,9 @@ const LF_PREFIX_DATA: [u8; 7] = [BYTE_LF, b'd', b'a', b't', b'a', b':', b' '];
 const U64_MAX_DIV_10: u64 = 1_844_674_407_370_955_161;
 const U64_MAX_MOD_10: u64 = 5;
 
-/// Default maximum incomplete line length: 64 KiB.
-pub const DEFAULT_MAX_LINE_BYTES: usize = 65_536;
+/// Default maximum incomplete line length: 1 MiB + 64 bytes prefix headroom.
+/// Sized so any single-line `data:` event up to `DEFAULT_MAX_DATA_BYTES` (1 MiB) fits cleanly.
+pub const DEFAULT_MAX_LINE_BYTES: usize = 1_048_640;
 /// Default maximum accumulated `data:` payload per event: 1 MiB.
 pub const DEFAULT_MAX_DATA_BYTES: usize = 1_048_576;
 /// Default maximum `event:` type length: 4 KiB.
@@ -64,7 +65,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Returns safe default resource limits (64 KiB line, 1 MiB data, 4 KiB event type, 4 KiB ID).
+    /// Returns safe default resource limits (1 MiB + 64 B line, 1 MiB data, 4 KiB event type, 4 KiB ID).
     pub fn default_limits() -> Limits
         ensures { result ≡ specs.default_limits }
     {
@@ -78,6 +79,10 @@ impl Limits {
 }
 
 /// Fail-closed parser error triggered when input violates configured `Limits`.
+///
+/// Once a `ParseError` occurs, callers MUST close/abandon the underlying byte stream.
+/// Never call `Parser::reset()` and continue feeding bytes from the same stream, or the
+/// remainder of an oversized line will be parsed as fresh SSE fields.
 #[derive(Clone, Copy)]
 pub enum ParseError {
     /// A line exceeded `Limits::max_line_bytes` before a line terminator arrived.
@@ -147,6 +152,7 @@ pub struct Parser {
     data: Vec<u8>,
     has_data: bool,
     event_type: Vec<u8>,
+    last_event_id_buf: Option<Vec<u8>>,
     last_event_id: Option<Vec<u8>>,
     pending_retry: Option<u64>,
     last_retry: Option<u64>,
@@ -215,6 +221,7 @@ impl Parser {
             data: Vec::new(),
             has_data: false,
             event_type: Vec::new(),
+            last_event_id_buf: None,
             last_event_id: None,
             pending_retry: None,
             last_retry: None,
@@ -222,6 +229,10 @@ impl Parser {
     }
 
     /// Resets all internal buffers, stream state, and error status while preserving `Limits`.
+    ///
+    /// Security note: after a `ParseError`, close/discard the offending transport stream before
+    /// reusing a reset parser on a brand-new connection; never feed leftover bytes from the
+    /// aborted stream into a reset parser.
     pub fn reset(&mut self)
         ensures { self.new ≡ specs.new_parser_with_limits self.old.limits }
     {
@@ -253,7 +264,11 @@ impl Parser {
         }
     }
 
-    /// Returns a copy of the last seen valid event ID, if any.
+    /// Returns a copy of the last **committed** event ID (updated only on a blank line per
+    /// WHATWG EventSource §9.2.6, never mid-event, and preserved across `ParseError` poisoning).
+    ///
+    /// Safe to use as the reconnection cursor (`Last-Event-ID`, after `is_http_header_safe`
+    /// validation and skipping empty `Some(b"")`) without losing uncommitted in-flight events.
     pub fn last_event_id(&self) -> Option<Vec<u8>>
         ensures { result ≡ self.now.last_event_id }
     {
@@ -367,7 +382,7 @@ impl Parser {
         self.data = Vec::new();
         self.has_data = false;
         self.event_type = Vec::new();
-        self.last_event_id = None;
+        self.last_event_id_buf = None;
         self.pending_retry = None;
     }
 
@@ -412,6 +427,9 @@ impl Parser {
         ensures event { result ≡ (specs.process_line self.old line.now).1 }
     {
         if line.is_empty() {
+            // WHATWG §9.2.6 dispatch step 1: commit last_event_id_buf to last_event_id
+            // (the buffer itself is not reset so the ID persists until changed by the server).
+            self.last_event_id = clone_opt_bytes(&self.last_event_id_buf);
             let pending_event = replace(&mut self.event_type, Vec::new());
             let retry = replace(&mut self.pending_retry, None);
             let data = replace(&mut self.data, Vec::new());
@@ -477,7 +495,7 @@ impl Parser {
             if val.len() > self.limits.max_id_bytes {
                 self.poison(ParseError::IdTooLong);
             } else if !contains_byte(val, BYTE_NUL) {
-                self.last_event_id = Some(clone_bytes(val));
+                self.last_event_id_buf = Some(clone_bytes(val));
             }
         } else if bytes_eq(field, &FIELD_RETRY) {
             if let Some(ms) = parse_retry(val) {

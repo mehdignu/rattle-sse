@@ -164,6 +164,39 @@ pub thm_blank_line_drains_event :
     (next.«data» ≡ []) × (next.has_data ≡ false) × (next.event_type ≡ []) × (next.pending_retry ≡ None)
 thm_blank_line_drains_event s = grind_qf
 
+-- P13: Uncommitted ID isolation & reconnect safety — non-blank lines never mutate
+-- committed `last_event_id`, blank lines commit `last_event_id_buf` (WHATWG §9.2.6 step 1),
+-- and fail-closed poisoning preserves the last committed reconnect ID.
+pub thm_apply_field_never_commits_id :
+    (s : Parser) (f v : List ℕ) → (apply_field s f v).last_event_id ≡ s.last_event_id
+thm_apply_field_never_commits_id s f v = grind_qf
+
+pub thm_nonblank_line_never_commits_id :
+    (s : Parser) (line : List ℕ) → length line ≢ 0 → (process_line s line).0.last_event_id ≡ s.last_event_id
+thm_nonblank_line_never_commits_id s line nonempty =
+    go (find_byte line byte_colon) refl
+  where
+    go : (c : Option ℕ) → find_byte line byte_colon ≡ c → (process_line s line).0.last_event_id ≡ s.last_event_id
+    go None hc = grind_qf (nonempty, hc, thm_apply_field_never_commits_id s line [])
+    go (Some k) hc = grind_qf (nonempty, hc, thm_apply_field_never_commits_id s (take k line) (strip_leading_space (drop (k + 1) line)))
+
+pub thm_blank_line_commits_id :
+    (s : Parser) → (process_line s []).0.last_event_id ≡ s.last_event_id_buf
+thm_blank_line_commits_id s = grind_qf
+
+pub thm_poison_preserves_committed_id :
+    (s : Parser) (err : ParseError) → (poison s err).last_event_id ≡ s.last_event_id
+thm_poison_preserves_committed_id s err = refl
+
+-- Reusable ID validity predicate (bounded + zero CR/LF/NUL).
+abbrev pub ValidId : Limits → Option (List ℕ) → Type 0
+ValidId _ None = ⊤
+ValidId lim (Some id) =
+    (length id ≤ lim.max_id_bytes)
+      × (contains_byte id byte_cr ≡ false)
+      × (contains_byte id byte_lf ≡ false)
+      × (contains_byte id byte_nul ≡ false)
+
 -- Security invariant for emitted events (resource bounds + zero CRLF/NUL smuggling).
 abbrev pub ValidEvent : Limits → Event → Type 0
 ValidEvent lim ev =
@@ -172,14 +205,7 @@ ValidEvent lim ev =
       × (0 < length ev.event)
       × (contains_byte ev.event byte_cr ≡ false)
       × (contains_byte ev.event byte_lf ≡ false)
-      × (elim ev.id [
-            None ↦ ⊤
-          | Some id ↦
-              (length id ≤ lim.max_id_bytes)
-                × (contains_byte id byte_cr ≡ false)
-                × (contains_byte id byte_lf ≡ false)
-                × (contains_byte id byte_nul ≡ false)
-        ])
+      × ValidId lim ev.id
 
 abbrev pub AllValidEvents : Limits → List Event → Type 0
 AllValidEvents _ [] = ⊤
@@ -196,28 +222,22 @@ ValidParser s =
       × (length s.event_type ≤ s.limits.max_event_type_bytes)
       × (contains_byte s.event_type byte_cr ≡ false)
       × (contains_byte s.event_type byte_lf ≡ false)
-      × (elim s.last_event_id [
-            None ↦ ⊤
-          | Some id ↦
-              (length id ≤ s.limits.max_id_bytes)
-                × (contains_byte id byte_cr ≡ false)
-                × (contains_byte id byte_lf ≡ false)
-                × (contains_byte id byte_nul ≡ false)
-        ])
+      × ValidId s.limits s.last_event_id_buf
+      × ValidId s.limits s.last_event_id
       × (elim s.error [
             None ↦ ⊤
           | Some _ ↦
               (s.line ≡ []) × (s.«data» ≡ []) × (s.has_data ≡ false)
-                × (s.event_type ≡ []) × (s.last_event_id ≡ None) × (s.pending_retry ≡ None)
+                × (s.event_type ≡ []) × (s.last_event_id_buf ≡ None) × (s.pending_retry ≡ None)
         ])
 
 pub thm_new_parser_valid : (lim : Limits) → ValidParser (new_parser_with_limits lim)
 thm_new_parser_valid lim =
-    (omega , refl , refl , omega , refl , omega , refl , refl , tt , tt)
+    (omega , refl , refl , omega , refl , omega , refl , refl , tt , tt , tt)
 
-pub thm_poison_valid : (s : Parser) (err : ParseError) → ValidParser (poison s err)
-thm_poison_valid s err =
-    (omega , refl , refl , omega , refl , omega , refl , refl , tt , (refl , refl , refl , refl , refl , refl))
+pub thm_poison_valid : (s : Parser) (err : ParseError) → ValidParser s → ValidParser (poison s err)
+thm_poison_valid s err vs =
+    (omega , refl , refl , omega , refl , omega , refl , refl , tt , vs.9 , (refl , refl , refl , refl , refl , refl))
 
 pub thm_push_line_byte_valid :
     (s : Parser) (b : ℕ) → ValidParser s → s.error ≡ None → b ≢ byte_cr → b ≢ byte_lf
@@ -228,7 +248,7 @@ thm_push_line_byte_valid s b vs no_err ne_cr ne_lf =
     go : (fits : Bool) → ltb (length s.line) s.limits.max_line_bytes ≡ fits → ValidParser (push_line_byte s b).0
     go false h =
         let eq : (push_line_byte s b).0 ≡ poison s LineTooLong = grind_qf (h) in
-        grind (eq, thm_poison_valid s LineTooLong)
+        grind (eq, thm_poison_valid s LineTooLong vs)
     go true h =
         let ok_cr : contains_byte (s.line ++ [ b ]) byte_cr ≡ false =
             contains_byte_append s.line [ b ] byte_cr vs.1 (grind_qf (ne_cr)) in
@@ -246,6 +266,7 @@ thm_push_line_byte_valid s b vs no_err ne_cr ne_lf =
             vs.6 ,
             vs.7 ,
             vs.8 ,
+            vs.9 ,
             grind_qf (no_err)
         ) in
         grind (eq, vp)
@@ -271,7 +292,7 @@ thm_apply_field_valid s field val vs no_err val_cr val_lf =
             → ValidParser (apply_field s field val)
         go_big true htb =
             let eq : apply_field s field val ≡ poison s DataTooLong = grind_qf (hd, htb) in
-            grind (eq, thm_poison_valid s DataTooLong)
+            grind (eq, thm_poison_valid s DataTooLong vs)
         go_big false htb =
             let data_app1 : contains_byte (s.«data» ++ [ byte_lf ] ++ val) byte_cr ≡ false =
                 contains_byte_append (s.«data» ++ [ byte_lf ]) val byte_cr
@@ -286,7 +307,7 @@ thm_apply_field_valid s field val vs no_err val_cr val_lf =
             let len_ok : length p.«data» ≤ s.limits.max_data_bytes = grind (lengths, htb) in
             let cr_ok : contains_byte p.«data» byte_cr ≡ false = grind_qf (data_app1, data_app0) in
             let vp : ValidParser p = (
-                vs.0 , vs.1 , vs.2 , len_ok , cr_ok , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (no_err)
+                vs.0 , vs.1 , vs.2 , len_ok , cr_ok , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (no_err)
             ) in
             grind (eq, vp)
     go_data false hd =
@@ -299,12 +320,12 @@ thm_apply_field_valid s field val vs no_err val_cr val_lf =
             go_ev_big : (tb : Bool) → ltb s.limits.max_event_type_bytes (length val) ≡ tb → ValidParser (apply_field s field val)
             go_ev_big true htb =
                 let eq : apply_field s field val ≡ poison s EventTypeTooLong = grind_qf (hd, he, htb) in
-                grind (eq, thm_poison_valid s EventTypeTooLong)
+                grind (eq, thm_poison_valid s EventTypeTooLong vs)
             go_ev_big false htb =
                 let p : Parser = record s { event_type = val } in
                 let eq : apply_field s field val ≡ p = grind_qf (hd, he, htb) in
                 let vp : ValidParser p = (
-                    vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , grind_qf (htb) , val_cr , val_lf , vs.8 , grind_qf (no_err)
+                    vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , grind_qf (htb) , val_cr , val_lf , vs.8 , vs.9 , grind_qf (no_err)
                 ) in
                 grind (eq, vp)
         go_ev false he =
@@ -317,7 +338,7 @@ thm_apply_field_valid s field val vs no_err val_cr val_lf =
                 go_id_big : (tb : Bool) → ltb s.limits.max_id_bytes (length val) ≡ tb → ValidParser (apply_field s field val)
                 go_id_big true htb =
                     let eq : apply_field s field val ≡ poison s IdTooLong = grind_qf (hd, he, hi, htb) in
-                    grind (eq, thm_poison_valid s IdTooLong)
+                    grind (eq, thm_poison_valid s IdTooLong vs)
                 go_id_big false htb =
                     go_nul (contains_byte val byte_nul) refl
                   where
@@ -326,11 +347,12 @@ thm_apply_field_valid s field val vs no_err val_cr val_lf =
                         let eq : apply_field s field val ≡ s = grind_qf (hd, he, hi, htb, hnul) in
                         grind (eq, vs)
                     go_nul false hnul =
-                        let p : Parser = record s { last_event_id = Some val } in
+                        let p : Parser = record s { last_event_id_buf = Some val } in
                         let eq : apply_field s field val ≡ p = grind_qf (hd, he, hi, htb, hnul) in
                         let vp : ValidParser p = (
                             vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 ,
                             (grind_qf (htb) , val_cr , val_lf , hnul) ,
+                            vs.9 ,
                             grind_qf (no_err)
                         ) in
                         grind (eq, vp)
@@ -352,7 +374,7 @@ thm_apply_field_valid s field val vs no_err val_cr val_lf =
                         let p : Parser = record s { pending_retry = Some ms; last_retry = Some ms } in
                         let eq : apply_field s field val ≡ p = grind_qf (hd, he, hi, hr, hms) in
                         let vp : ValidParser p = (
-                            vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (no_err)
+                            vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (no_err)
                         ) in
                         grind (eq, vp)
 
@@ -374,20 +396,32 @@ thm_process_line_valid s line vs no_err line_cr line_lf =
             → ValidParser (process_line s line).0
               × elim (process_line s line).1 [ None ↦ ⊤ | Some ev ↦ ValidEvent s.limits ev ]
         go_has false h_hd =
-            let cleared = record s { «data» = []; has_data = false; event_type = []; pending_retry = None } in
+            let cleared = record s {
+                «data» = [];
+                has_data = false;
+                event_type = [];
+                last_event_id = s.last_event_id_buf;
+                pending_retry = None;
+            } in
             let vc : ValidParser cleared = (
-                vs.0 , vs.1 , vs.2 , omega , refl , omega , refl , refl , vs.8 , grind_qf (no_err)
+                vs.0 , vs.1 , vs.2 , omega , refl , omega , refl , refl , vs.8 , vs.8 , grind_qf (no_err)
             ) in
             grind (h_empty, h_hd, vc)
         go_has true h_hd =
-            let cleared = record s { «data» = []; has_data = false; event_type = []; pending_retry = None } in
+            let cleared = record s {
+                «data» = [];
+                has_data = false;
+                event_type = [];
+                last_event_id = s.last_event_id_buf;
+                pending_retry = None;
+            } in
             let vc : ValidParser cleared = (
-                vs.0 , vs.1 , vs.2 , omega , refl , omega , refl , refl , vs.8 , grind_qf (no_err)
+                vs.0 , vs.1 , vs.2 , omega , refl , omega , refl , refl , vs.8 , vs.8 , grind_qf (no_err)
             ) in
             let ev : Event = record {
                 «data» = s.«data»;
                 event = cond (eqb (length s.event_type) 0) default_event_type s.event_type;
-                id = s.last_event_id;
+                id = s.last_event_id_buf;
                 retry = s.pending_retry;
             } in
             let vev : ValidEvent s.limits ev = (
@@ -428,10 +462,10 @@ thm_step_byte_done_valid s b vs no_err =
     go_lf true h_lf =
         let s_lf_clear : Parser = record s { line = [] } in
         let v_lf_clear : ValidParser s_lf_clear =
-            (omega , refl , refl , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (no_err)) in
+            (omega , refl , refl , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (no_err)) in
         let s_no_cr : Parser = record s { saw_cr = false } in
         let v_no_cr : ValidParser s_no_cr =
-            (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (no_err)) in
+            (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (no_err)) in
         let res = thm_process_line_valid s_lf_clear s.line v_lf_clear no_err vs.1 vs.2 in
         grind (h_lf, v_no_cr, res)
     go_lf false h_lf =
@@ -443,13 +477,13 @@ thm_step_byte_done_valid s b vs no_err =
         go_cr true h_cr =
             let s_cr_clear : Parser = record s { saw_cr = true; line = [] } in
             let v_cr_clear : ValidParser s_cr_clear =
-                (omega , refl , refl , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (no_err)) in
+                (omega , refl , refl , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (no_err)) in
             let res = thm_process_line_valid s_cr_clear s.line v_cr_clear no_err vs.1 vs.2 in
             grind (h_lf, h_cr, res)
         go_cr false h_cr =
             let s_no_cr : Parser = record s { saw_cr = false } in
             let v_no_cr : ValidParser s_no_cr =
-                (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (no_err)) in
+                (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (no_err)) in
             let vp = thm_push_line_byte_valid s_no_cr b v_no_cr no_err (grind_qf (h_cr)) (grind_qf (h_lf)) in
             grind (h_lf, h_cr, vp)
 
@@ -474,10 +508,10 @@ thm_step_byte_preserves_valid s b vs =
         go_bom Start h_bm =
             let s_done : Parser = record s { bom = Done } in
             let v_done : ValidParser s_done =
-                (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
             let s_ef : Parser = record s { bom = SeenEf } in
             let v_ef : ValidParser s_ef =
-                (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
             let r_done = thm_step_byte_done_valid s_done b v_done h_err in
             grind (h_err, h_bm, v_ef, r_done)
         go_bom SeenEf h_bm =
@@ -490,19 +524,19 @@ thm_step_byte_preserves_valid s b vs =
             go_p0 false h0 =
                 let s_done : Parser = record s { bom = Done } in
                 let v_done : ValidParser s_done =
-                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
                 let s_bb : Parser = record s { bom = SeenEfBb } in
                 let v_bb : ValidParser s_bb =
-                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
                 let vp0 = thm_push_line_byte_valid s_done bom_0 v_done h_err grind_qf grind_qf in
                 grind (h_err, h_bm, v_bb, vp0, h0)
             go_p0 true h0 =
                 let s_done : Parser = record s { bom = Done } in
                 let v_done : ValidParser s_done =
-                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
                 let s_bb : Parser = record s { bom = SeenEfBb } in
                 let v_bb : ValidParser s_bb =
-                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
                 let p0 = push_line_byte s_done bom_0 in
                 let vp0 = thm_push_line_byte_valid s_done bom_0 v_done h_err grind_qf grind_qf in
                 let p0_no_err : p0.0.error ≡ None = grind_qf (h_err, h0) in
@@ -519,7 +553,7 @@ thm_step_byte_preserves_valid s b vs =
             go_p0 false h0 =
                 let s_done : Parser = record s { bom = Done } in
                 let v_done : ValidParser s_done =
-                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                    (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
                 let vp0 = thm_push_line_byte_valid s_done bom_0 v_done h_err grind_qf grind_qf in
                 grind (h_err, h_bm, v_done, vp0, h0)
             go_p0 true h0 =
@@ -532,7 +566,7 @@ thm_step_byte_preserves_valid s b vs =
                 go_p1 false h1 =
                     let s_done : Parser = record s { bom = Done } in
                     let v_done : ValidParser s_done =
-                        (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                        (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
                     let p0 = push_line_byte s_done bom_0 in
                     let vp0 = thm_push_line_byte_valid s_done bom_0 v_done h_err grind_qf grind_qf in
                     let p0_no_err : p0.0.error ≡ None = grind_qf (h_err, h0) in
@@ -541,7 +575,7 @@ thm_step_byte_preserves_valid s b vs =
                 go_p1 true h1 =
                     let s_done : Parser = record s { bom = Done } in
                     let v_done : ValidParser s_done =
-                        (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , grind_qf (h_err)) in
+                        (vs.0 , vs.1 , vs.2 , vs.3 , vs.4 , vs.5 , vs.6 , vs.7 , vs.8 , vs.9 , grind_qf (h_err)) in
                     let p0 = push_line_byte s_done bom_0 in
                     let vp0 = thm_push_line_byte_valid s_done bom_0 v_done h_err grind_qf grind_qf in
                     let p0_no_err : p0.0.error ≡ None = grind_qf (h_err, h0) in
@@ -620,16 +654,7 @@ thm_valid_event_formattable lim ev vev =
         go_id ev.id refl vev.5 in
     (wire , grind_qf (vev.1, vev.2, vev.3, vev.4, id_ok))
   where
-    go_id : (oid : Option (List ℕ)) → ev.id ≡ oid
-        → elim oid [
-              None ↦ ⊤
-            | Some id ↦
-                (length id ≤ lim.max_id_bytes)
-                  × (contains_byte id byte_cr ≡ false)
-                  × (contains_byte id byte_lf ≡ false)
-                  × (contains_byte id byte_nul ≡ false)
-          ]
-        → id_invalid oid ≡ false
+    go_id : (oid : Option (List ℕ)) → ev.id ≡ oid → ValidId lim oid → id_invalid oid ≡ false
     go_id None _ _ = refl
     go_id (Some id) _ h = grind_qf (h.1, h.2, h.3)
 
@@ -684,7 +709,45 @@ pub witness_roundtrip_custom :
     ]
 witness_roundtrip_custom = refl
 
--- Security witnesses: resource limits trigger fail-closed poisoning and drop buffers.
+-- Security & reconnect witnesses: uncommitted ID isolation, fail-closed poisoning, and ID preservation.
+pub witness_uncommitted_id_not_exposed :
+    -- "id: 1\ndata: a\n\nid: 2\ndata: b\n" (no trailing blank line: "2" must NOT commit)
+    let res = feed_bytes new_parser [
+        105, 100, 58, 32, 49, 10,
+        100, 97, 116, 97, 58, 32, 97, 10, 10,
+        105, 100, 58, 32, 50, 10,
+        100, 97, 116, 97, 58, 32, 98, 10
+    ] in
+    (res.0.last_event_id ≡ Some [ 49 ])
+      × (res.1 ≡ [ record { «data» = [ 97 ]; event = default_event_type; id = Some [ 49 ]; retry = None } ])
+witness_uncommitted_id_not_exposed = (refl , refl)
+
+pub witness_blank_line_commits_dataless_id :
+    -- "id: 1\ndata: a\n\nid: 2\n\n" (blank line commits "2" per WHATWG §9.2.6 step 1, even with no data)
+    let res = feed_bytes new_parser [
+        105, 100, 58, 32, 49, 10,
+        100, 97, 116, 97, 58, 32, 97, 10, 10,
+        105, 100, 58, 32, 50, 10, 10
+    ] in
+    (res.0.last_event_id ≡ Some [ 50 ])
+      × (res.1 ≡ [ record { «data» = [ 97 ]; event = default_event_type; id = Some [ 49 ]; retry = None } ])
+witness_blank_line_commits_dataless_id = (refl , refl)
+
+pub witness_poison_keeps_committed_id :
+    -- "id: 1\ndata: a\n\nid: 2\ndata: abc\n" with max_data_bytes=2 -> DataTooLong, preserves committed "1"
+    let lim : Limits = record { max_line_bytes = 32; max_data_bytes = 2; max_event_type_bytes = 8; max_id_bytes = 8 } in
+    let res = feed_bytes (new_parser_with_limits lim) [
+        105, 100, 58, 32, 49, 10,
+        100, 97, 116, 97, 58, 32, 97, 10, 10,
+        105, 100, 58, 32, 50, 10,
+        100, 97, 116, 97, 58, 32, 97, 98, 99, 10
+    ] in
+    (res.0.error ≡ Some DataTooLong)
+      × (res.0.last_event_id ≡ Some [ 49 ])
+      × (res.0.last_event_id_buf ≡ None)
+      × (res.0.«data» ≡ [])
+witness_poison_keeps_committed_id = (refl , refl , refl , refl)
+
 pub witness_line_too_long_poisons :
     let lim : Limits = record { max_line_bytes = 3; max_data_bytes = 16; max_event_type_bytes = 8; max_id_bytes = 8 } in
     let res = feed_bytes (new_parser_with_limits lim) [ 97, 98, 99, 100 ] in
@@ -694,8 +757,8 @@ witness_line_too_long_poisons = (refl , refl , refl)
 pub witness_id_too_long_poisons :
     let lim : Limits = record { max_line_bytes = 32; max_data_bytes = 16; max_event_type_bytes = 8; max_id_bytes = 2 } in
     let res = feed_bytes (new_parser_with_limits lim) [ 105, 100, 58, 32, 97, 98, 99, 10 ] in
-    (res.0.error ≡ Some IdTooLong) × (res.0.last_event_id ≡ None) × (res.1 ≡ [])
-witness_id_too_long_poisons = (refl , refl , refl)
+    (res.0.error ≡ Some IdTooLong) × (res.0.last_event_id_buf ≡ None) × (res.0.last_event_id ≡ None) × (res.1 ≡ [])
+witness_id_too_long_poisons = (refl , refl , refl , refl)
 
 pub witness_data_too_long_poisons :
     let lim : Limits = record { max_line_bytes = 32; max_data_bytes = 2; max_event_type_bytes = 8; max_id_bytes = 8 } in

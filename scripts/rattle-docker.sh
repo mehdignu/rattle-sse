@@ -18,11 +18,15 @@ mkdir -p "$BAZEL_CACHE/home" "$BAZEL_CACHE/out"
 
 DOCKER_ARGS=(
   --rm
-  --user "$(id -u):$(id -g)"
   --cap-drop=ALL
   --security-opt=no-new-privileges
   -e "HOME=$BAZEL_CACHE/home"
 )
+# In rootless Docker, container UID 0 maps to the invoking unprivileged host UID;
+# passing --user $(id -u):$(id -g) maps to a subordinate UID that cannot write bind mounts.
+if ! docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
+  DOCKER_ARGS+=(--user "$(id -u):$(id -g)")
+fi
 if [ "${RATTLE_OFFLINE:-0}" = "1" ]; then
   DOCKER_ARGS+=(--network=none)
 fi
